@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CORE = join(HERE, '..', 'app', 'js', 'core');
+const CORE = join(HERE, '..', 'docs', 'js', 'core');
 
 const { HttpCall, Project, safeName, looksLikeJson } = await import(`file://${join(CORE, 'model.js')}`);
 const { parseCurl, parseHar, parseAuto, splitShellLine } = await import(`file://${join(CORE, 'parsers.js')}`);
