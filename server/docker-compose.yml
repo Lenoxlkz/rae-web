@@ -1,21 +1,19 @@
-version: "3.9"
-
+# Servidor de captura de rae-web en un solo contenedor.
+#
+# Uso:
+#   docker compose up -d        # arranca en http://localhost:8000
+#   docker compose logs -f      # ver qué está haciendo
+#   docker compose down         # detener
+#
+# La imagen ya incluye Obscura (motor ligero) y Chromium de respaldo,
+# así que no hace falta ningún otro servicio.
 services:
-  obscura:
-    image: h4ckf0r0day/obscura:latest
-    command: serve --port 9222
-    ports:
-      - "127.0.0.1:9222:9222"
-    restart: unless-stopped
-
-  rae-server:
+  rae-web:
     build: .
-    environment:
-      RAE_OBSCURA_WS: ws://obscura:9222/devtools/browser
-      RAE_ALLOW_PRIVATE: "0"
-      RAE_CAPTURE_TIMEOUT_S: "120"
     ports:
       - "8000:8000"
-    depends_on:
-      - obscura
+    environment:
+      # 0 = no capturar webs internas/privadas (lo normal y seguro)
+      RAE_ALLOW_PRIVATE: "0"
+      RAE_CAPTURE_TIMEOUT_S: "120"
     restart: unless-stopped

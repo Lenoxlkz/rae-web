@@ -1,0 +1,22 @@
+# Blueprint de Render · despliegue en un clic del servidor de captura de rae-web
+#
+# Cómo usarlo: pulsa el botón "Deploy to Render" del README del repositorio,
+# o entra a dashboard.render.com → New + → Blueprint y selecciona este repo.
+# Render leerá este archivo y configurará todo solo.
+#
+# Plan "free": suficiente para uso personal (duerme tras 15 min de inactividad
+# y despierta con la primera petición; ~750 horas/mes incluidas).
+services:
+  - type: web
+    name: rae-web-capture
+    runtime: docker
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    plan: free
+    # Render vigilará esta ruta para saber si el servicio está vivo:
+    healthCheckPath: /api/health
+    envVars:
+      - key: RAE_ALLOW_PRIVATE
+        value: "0"
+      - key: RAE_CAPTURE_TIMEOUT_S
+        value: "120"

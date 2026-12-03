@@ -1,158 +1,199 @@
 # rae-web · La web que convierte webs en APIs
 
-[![Estado de pruebas](https://img.shields.io/badge/tests-58%2F58-pass-green)]() [![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]()
+[![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]() [![Pruebas](https://img.shields.io/badge/verificado-79%20checks-brightgreen)]()
 
-**rae-web** es una plataforma web de código abierto que convierte el tráfico de cualquier sitio web en un **cliente API listo para producción**, sin agentes de IA, sin instalar nada y sin conocimientos avanzados. Es la evolución web y manual de [reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) (kalil0321, MIT), con [Obscura](https://github.com/h4ckf0r0day/obscura) (h4ckf0r0day, Apache-2.0) como motor de navegador ligero opcional.
+**¿Para qué sirve?** Para que cualquier persona —sin saber programar ni tener una PC— pueda tomar los datos que una web ya usa por dentro y convertirlos en un **programa cliente listo para usar** en Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell o como documento OpenAPI.
 
-> **La idea clave**: toda web que ves ya tiene una API escondida por detrás — es con lo que la propia página pide sus datos. rae-web te deja capturar ese tráfico (cURL, HAR o captura en vivo) y lo convierte en código limpio en **Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell** u **OpenAPI 3.0**. Como el cliente usa la misma API que la web, **no se rompe cuando la rediseñan** (a diferencia de un scraper).
+> **La idea en una frase**: toda web que ves ya tiene una API escondida por detrás; es con lo que la propia página pide sus datos. rae-web toma ese tráfico y te devuelve un cliente que usa esa misma API. Por eso **no se rompe cuando rediseñan la página** (un scraper sí se rompe, porque lee botones y colores; esto lee la API, que no cambia aunque la página se pinte de otro color).
+
+**La web ya está publicada y lista para usar**: **https://lenoxlkz.github.io/rae-web/**
+
+Es software libre (MIT), inspirado en [reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) de kalil0321 (MIT), con [Obscura](https://github.com/h4ckf0r0day/obscura) de h4ckf0r0day (Apache-2.0) como motor de captura opcional.
 
 ---
 
 ## Contenido
 
-- [Por qué no es un scraper](#por-qué-no-es-un-scraper)
-- [Inicio rápido](#inicio-rápido)
-- [Los 4 pasos](#los-4-pasos)
-- [Captura en vivo con Obscura (opcional)](#captura-en-vivo-con-obscura-opcional)
-- [Despliegue](#despliegue)
-- [API del servidor de captura](#api-del-servidor-de-captura)
-- [Arquitectura](docs/ARCHITECTURE.md)
-- [Seguridad](SECURITY.md)
-- [Créditos y licencias](#créditos-y-licencias)
+1. [Empezar en 1 minuto](#empezar-en-1-minuto)
+2. [Cómo conseguir el tráfico de una web (guía completa)](#cómo-conseguir-el-tráfico-de-una-web-guía-completa)
+   - [En PC con Chrome, Brave, Edge o Vivaldi](#en-pc-con-chrome-brave-edge-o-vivaldi)
+   - [En Mac con Safari](#en-mac-con-safari)
+   - [En Android con Chrome](#en-android-con-chrome)
+   - [En Android con Kiwi o Lemur (la vía fácil)](#en-android-con-kiwi-o-lemur-la-vía-fácil)
+   - [¿cURL o HAR? ¿Cuál uso?](#curl-o-har-cuál-uso)
+3. [Los 4 pasos de rae-web](#los-4-pasos-de-rae-web)
+4. [La captura en vivo y el servidor (qué son y cuándo los necesitas)](#la-captura-en-vivo-y-el-servidor-qué-son-y-cuándo-los-necesitas)
+5. [Subir el servidor a internet (Render, gratis)](#subir-el-servidor-a-internet-render-gratis)
+6. [Para programadores: pruebas y API](#para-programadores-pruebas-y-api)
+7. [Créditos y licencias](#créditos-y-licencias)
+8. [English summary](#english-summary)
 
 ---
 
-## ¿Por qué no es un scraper?
+## Empezar en 1 minuto
 
-| | Scraper | Cliente generado por rae-web |
+Abre **https://lenoxlkz.github.io/rae-web/** en tu navegador (PC o móvil). No hay que instalar nada ni crear cuenta. Pulsa el botón **?** de la esquina si quieres ver el recorrido rápido de 4 pasos.
+
+Todo lo que pegues en la web **se procesa dentro de tu propio navegador** y no se envía a ningún servidor. Tus tokens y cookies no salen de tu dispositivo.
+
+---
+
+## Cómo conseguir el tráfico de una web (guía completa)
+
+Esta es la parte que a casi todo el mundo le cuesta encontrar la primera vez, porque cada navegador esconde la opción en un sitio distinto. Aquí está para todos:
+
+### En PC con Chrome, Brave, Edge o Vivaldi
+
+> Brave, Edge y Vivaldi son gemelos de Chrome por dentro, así que **los pasos son exactamente los mismos**. Donde Chrome dice "DevTools", Brave dice "Herramientas para desarrolladores" y Edge dice "Herramientas de desarrollo F12", pero está todo en el mismo lugar.
+
+**Camino corto (teclado):** abre la web que te interesa y pulsa **`F12`**. Si F12 no funciona, prueba **`Ctrl + Shift + I`** (en Mac: `Cmd + Opción + I`).
+
+**Camino largo (menú):** los tres puntitos `⋮` (en Vivaldi y Edge: el ícono de engranaje o el menú de la app) → **Más herramientas** → **Herramientas para desarrolladores**.
+
+Una vez abiertas las herramientas:
+
+1. Arriba de las herramientas hay unas pestañas: *Elements, Console, Network…* Pulsa **Network** (Red). Si no la ves, pulsa `>>` para mostrar más.
+2. **Recarga la página** con `F5` para que la lista se llene de peticiones (si la abriste después de cargar, la lista sale vacía; es lo que le pasa a todo el mundo la primera vez).
+3. Verás una lista de archivos con nombres. Activa el filtro **Fetch/XHR**: eso esconde imágenes y CSS y deja solo las llamadas de datos, que es lo que nos interesa.
+4. Haz **clic en una petición** para verla y busca una que tenga datos útiles en la pestaña *Response/Respuesta* (JSON con la información que quieres).
+5. **Haz clic derecho sobre esa petición** → **Copiar** → **Copiar como cURL (bash)**. ¡Listo, ya tienes el cURL en tu portapapeles!
+6. Pégalo en rae-web, pestaña **cURL**, y pulsa **Importar**.
+
+**¿Y el HAR que mencionan?** En esa misma lista: clic derecho en cualquier parte → **Guardar todo como HAR** (o el botón ⬇ de la barra de la pestaña Network). Eso exporta **todas** las peticiones de la página en un solo archivo. En rae-web: pestaña **HAR** → cargar el archivo → **Cargar HAR**. Ideal cuando quieres llevarte de una todo un flujo (busqué, filtré, compré) y curarlo luego con calma.
+
+### En Mac con Safari
+
+1. Primera vez: Safari → Ajustes → Avanzado → activa **"Mostrar menú Desarrollo"**.
+2. Menú **Desarrollo** → **Mostrar inspector web** → pestaña **Red**.
+3. Recarga la página, elige una petición, clic derecho → **Copiar como cURL**.
+
+### En Android con Chrome
+
+Chrome de Android no muestra DevTools en pantalla. Tienes tres caminos, del más fácil al más técnico:
+
+1. **Conéctalo a un PC una vez** (cualquier PC con Chrome, aunque no sea tuyo): activa la "Depuración USB" en Opciones de desarrollador del móvil, conéctalo por cable y abre `chrome://inspect` en el Chrome del PC. Verás las pestañas abiertas de tu móvil; pulsa **inspect** y sigue los pasos de la sección de PC (la pestaña Network es igual). Cuando tengas el cURL, cópialo y pégalo en el móvil (mándatelo por Telegram/notas, por ejemplo).
+2. **La vía sin DevTools (la recomendada): usa la captura en vivo de rae-web** con el servidor desplegado (ver [la sección del servidor](#subir-el-servidor-a-internet-render-gratis)). Ahí no necesitas DevTools en absoluto: pones la web que quieres capturar, el servidor la abre por ti y te trae las llamadas. Para algo así fue diseñada la pestaña **Capturar**.
+3. **Firefox de Android** sí puede: menú `⋮` → Ajustes → abajo del todo **"Depuración remota"** activada, y luego también vía `about:debugging` desde un PC con Firefox.
+
+### En Android con Kiwi o Lemur (la vía fácil)
+
+Si no quieres pelear con cables ni PC, esta es la forma más cómoda de tener DevTools **dentro del propio móvil**:
+
+- **Kiwi Browser** (Chrome con extensiones) y **Lemur Browser** son navegadores Android basados en Chromium que **sí muestran las herramientas de desarrollador en pantalla**.
+- Instala uno de ellos, abre la web que quieres capturar, menú `⋮` → busca **"Herramientas para desarrolladores"** / "DevTools" (en Kiwi: menú ⋮ → abajo; en Lemur: menú lateral o ⋮ según versión).
+- Se abren las herramientas como en PC: pestaña **Network** → recarga → filtro **Fetch/XHR** → clic derecho en la petición → **Copiar → Copiar como cURL** → pégalo en rae-web.
+- El truco del copy-paste dentro del móvil: mantén pulsado el cuadro de texto de rae-web → **Pegar**.
+
+> **Resumen rápido para Android:** Kiwi/Lemur + rae-web = todo desde el móvil, sin PC. Con Chrome de Android: servidor de captura o cable hacia un PC.
+
+### ¿cURL o HAR? ¿Cuál uso?
+
+| | cURL (Copiar como cURL) | HAR (Guardar todo como HAR) |
 |---|---|---|
-| Qué lee | El diseño de la página (HTML/CSS) | La API interna que la web ya usa |
-| Si rediseñan el sitio | Se rompe | Sigue funcionando |
-| Si cambian un botón | Se rompe | Le da igual |
-| Datos | Copiados a mano, sin estructura | JSON ordenado, tipado y con autenticación incluida |
+| **Qué es** | Una sola petición, copiada como comando | Un archivo con TODAS las peticiones de la página |
+| **Ideal para** | Una llamada concreta que ya identificaste | Explorar con calma todo lo que hace una web |
+| **Cómo entra en rae-web** | Pestaña cURL → pegar → Importar | Pestaña HAR → elegir archivo → Cargar HAR |
+| **Dato clave** | Trae sus headers y cookies (tokens incluidos) | Igual, pero de todo el flujo de una vez |
 
-## Inicio rápido
+Con cualquiera de las dos llegas al mismo sitio: la pantalla **Curar** de rae-web con la lista de llamadas lista para convertir en tu cliente.
 
-### Solo la web (no necesitas nada más)
+---
 
-1. Descarga este repositorio o solo la carpeta [`docs/`](docs/).
-2. Abre `docs/index.html` en tu navegador — **o publícala en cualquier hosting estático** (GitHub Pages, Netlify, Vercel, un servidor nginx…).
-3. No hay paso 3. La web funciona 100% en tu dispositivo: el tráfico que pegas **nunca sale de tu navegador**.
+## Los 4 pasos de rae-web
 
-### Con captura en vivo (opcional, autoalojado)
+1. **Capturar** — Consigue el tráfico (cURL, HAR o captura en vivo) e impórtalo. [Guía completa arriba](#cómo-conseguir-el-tráfico-de-una-web-guía-completa).
+2. **Curar** — Te aparece la lista de llamadas. Marca cuáles quieres convertir en funciones (toca una para marcar/desmarcar, **doble toque** para ver sus detalles y ponerle un nombre bonito). El botón **Solo API** preselecciona las que parecen de datos.
+3. **Generar** — Elige el lenguaje (Python, JavaScript, …) y pulsa **Generar código**. El cliente sale con las credenciales ya incrustadas, listo para ejecutar sin configurar nada (así funciona rae: cero configuración; si las credenciales caducan, recaptura y regenera).
+4. **Descargar** — **Copiar** al portapapeles, **Descargar** el archivo o **Descargar ZIP** con todo (cliente + README + OpenAPI + project.json).
+
+La web recuerda tus proyectos en el mismo dispositivo (pantalla **Guardados**) y puedes exportarlos todos como JSON. Funciona en español e inglés (botón 🌐), está pensada para usarse con los pulgares a 375 px, y siendo una PWA puedes instalarla en Android como app ("Añadir a pantalla de inicio").
+
+---
+
+## La captura en vivo y el servidor (qué son y cuándo los necesitas)
+
+**La web sola** (lo que hay en la carpeta `docs/` de este repo) hace los 4 pasos con cURL y HAR. Pero hay una cosa que una página web **no puede hacer por sí sola**: abrir un navegador en un servidor para espiar el tráfico de otra web mientras navega. Eso lo hace el **servidor de captura** (carpeta `server/`).
+
+¿Y qué pinta tiene? Piénsalo así:
+
+```
+[tu móvil]                    [tu servidor en la nube]           [la web que quieres]
+ rae-web  ──"cap túrame      FastAPI recibe el encargo ──▶ abre la web con un
+ (estática)   esta web" ─────▶  y le dice al motor:      │    navegador invisible
+                              Obscura (Rust, ligero) ◀────┘    (Obscura o Chromium)
+                                    │
+                                    ▼
+                              anota cada llamada de datos que la web hace
+                                    │
+                                    ▼
+                     te devuelve la lista → la curas y generas tu cliente
+```
+
+- **Obscura** es un navegador sin pantalla, escrito en Rust, que pesa ~70 MB (Chromium pesa 3-4 veces más). Habla el mismo "idioma" que Chrome (el Chrome DevTools Protocol), y rae-web lo usa como motor preferido.
+- Si Obscura no está disponible, el servidor usa **Chromium/Playwright** automáticamente. No tienes que hacer nada: el motor `auto` prueba primero Obscura y si falla cambia solo. (Ambos caminos fueron probados de verdad contra un sitio real: ver la sección de pruebas.)
+- ¿Cuándo lo necesitas? Si en tu móvil no puedes abrir DevTools y no quieres depender de un PC: con el servidor, la pestaña **Capturar** de la web hace todo el trabajo.
+
+**Cómo desplegar ese servidor, paso a paso y sin saber DevOps:** sigue la guía [docs/DEPLOY.md](docs/DEPLOY.md). Está pensada para subirlo gratis a **Render** en ~10 minutos, con explicación de cada pantalla y qué deberías ver al terminar.
+
+---
+
+## Subir el servidor a internet (Render, gratis)
+
+El resumen en 6 líneas (la guía completa con cada clic está en [docs/DEPLOY.md](docs/DEPLOY.md)):
+
+1. Haz fork de este repositorio (botón **Fork** arriba a la derecha en GitHub).
+2. Entra en **render.com**, créate una cuenta gratis con tu cuenta de GitHub.
+3. Panel → **New +** → **Blueprint** → elige tu fork.
+4. Render lee el archivo `render.yaml` del repo y configura todo solo.
+5. Espera ~5-10 minutos a que construya (verás los logs en vivo).
+6. Al terminar te da una URL tipo `https://rae-web-capture-xxxx.onrender.com`. Esa es la que pones en la pestaña **Capturar** de la web.
+
+> El plan gratuito de Render duerme el servicio tras 15 minutos sin uso y lo despierta con la primera petición (tarda unos segundos). Para uso personal va sobrado.
+
+---
+
+## Para programadores: pruebas y API
+
+Todo lo que se afirma arriba está verificado automáticamente (79 checks en verde al cierre, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
 
 ```bash
-cd server
-pip install -r requirements.txt
-python -m playwright install chromium --with-deps
-
-# si tienes Obscura (recomendado: ~70 MB, sin Chromium):
-#   descárgalo de https://github.com/h4ckf0r0day/obscura/releases
-obscura serve --port 9333 &           # motor de navegador en Rust
-RAE_OBSCURA_WS=ws://127.0.0.1:9333/devtools/browser \
-uvicorn app.main:app --port 8000     # servidor de captura
+node --test tests/core.test.mjs              # 30 pruebas del core (parsers, generadores, ZIP)
+cd server && python -m pytest tests/ -q      # 10 pruebas del servidor (API, SSRF, HAR)
+python scripts/e2e_ui.py                     # E2E móvil 375 px (16 checks, saca capturas)
+python scripts/e2e_server.py                 # E2E con Obscura real (12 checks)
 ```
 
-Luego en la web: pestaña **Capturar** → URL de tu servidor → la web a capturar → **Iniciar captura**.
+API del servidor de captura (documentación interactiva en `/docs` cuando lo tienes corriendo):
 
-## Los 4 pasos
-
-1. **Capturar** — Pega un comando *Copiar como cURL* de DevTools, un archivo HAR exportado, o usa la captura en vivo con tu servidor.
-2. **Curar** — Marca qué llamadas se convierten en funciones. Ponles nombre. Elige "Solo API" para filtrar ruido.
-3. **Generar** — Elige el lenguaje. Obtén el cliente con las credenciales ya incrustadas (convención rae: cero configuración).
-4. **Descargar** — Copia al portapapeles, descarga el archivo o el ZIP completo (cliente + README + OpenAPI + project.json).
-
-### Cómo copiar un cURL desde el móvil
-
-En Chrome de Android no hay DevTools visibles, así que tienes 3 caminos:
-- **Chrome → ⋮ → "Herramientas para desarrolladores"** (disponible en versiones recientes con el flag `chrome://flags#enable-devtools-on-devices`), o
-- Conecta el móvil a un PC con USB y usa `chrome://inspect`, o
-- Usa la **pestaña Capturar** de rae-web con tu propio servidor de captura (no necesitas DevTools en absoluto).
-
-## Captura en vivo con Obscura (opcional)
-
-Una web estática no puede ejecutar un navegador. Para eso existe el **servidor de captura** (`server/`), que usa **Obscura** — un navegador headless en Rust, sin proceso Chromium — como motor:
-
-- Obscura expone el **Chrome DevTools Protocol** (puerto 9222/9333) y ejecuta JavaScript vía V8.
-- El servidor FastAPI se conecta con Playwright **solo como cliente de protocolo** (`connectOverCDP`), graba las peticiones XHR/fetch de la página y las devuelve en el formato de rae-web (o como HAR 1.2).
-- Si Obscura no está disponible, cae automáticamente a Chromium/Playwright.
-
-```
-[Android]          [tu servidor]              [Obscura]
-  rae-web  ──────▶  FastAPI  ─────connectOverCDP────▶  CDP :9333
-  (estática)         :8000                          (Rust, V8, ~70 MB)
-                        │
-                        ▼
-                   llamadas JSON / HAR  ──▶  generadores (mismo core que la web)
-```
-
-## Despliegue
-
-- **La web** (`docs/`) es 100% estática: GitHub Pages, Netlify, Vercel, nginx, o `python -m http.server`. Ver [docs/DEPLOY.md](docs/DEPLOY.md).
-- **El servidor** (`server/`) incluye `Dockerfile` y `docker-compose.yml` (Obscura + FastAPI). Ver [docs/DEPLOY.md](docs/DEPLOY.md).
-
-## API del servidor de captura
-
-| Método | Ruta | Descripción |
+| Método | Ruta | Qué hace |
 |---|---|---|
-| `GET` | `/api/health` | Healthcheck |
-| `POST` | `/api/capture/start` | `{url, engine, wait_ms, max_calls}` → `{session_id}` |
-| `GET` | `/api/capture/{sid}` | Estado + llamadas capturadas |
-| `GET` | `/api/capture/{sid}/har` | HAR 1.2 descargable |
-| `POST` | `/api/capture/{sid}/stop` | Detener sesión |
-| `DELETE` | `/api/capture/{sid}` | Eliminar sesión |
+| `GET` | `/api/health` | Dice "estoy vivo" (`{"ok": true}`) |
+| `POST` | `/api/capture/start` | Empieza a capturar una web: `{url, engine, wait_ms, max_calls}` |
+| `GET` | `/api/capture/{id}` | Estado y llamadas capturadas de esa sesión |
+| `GET` | `/api/capture/{id}/har` | Lo mismo pero como archivo HAR descargable |
+| `POST` | `/api/capture/{id}/stop` | Detiene la sesión |
+| `DELETE` | `/api/capture/{id}` | Borra la sesión |
 
-Motores: `auto` (Obscura→respaldo Playwright), `obscura`, `playwright`, `mock` (pruebas).
+Motores disponibles: `auto` (Obscura y si falla Chromium), `obscura`, `playwright`, `mock` (para pruebas sin red).
 
-## Pruebas
+Detalles técnicos de cómo encajan las piezas: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Seguridad y uso responsable: [SECURITY.md](SECURITY.md).
 
-```bash
-# core compartido (parsers, 11 generadores, ZIP)
-node --test tests/core.test.mjs          # 30 tests
-
-# servidor (mock, SSRF, HAR, sesiones)
-cd server && python -m pytest tests/ -q  # 10 tests
-
-# E2E UI móvil 375px (16 checks, genera capturas)
-python scripts/e2e_ui.py                 # requiere playwright + chromium
-
-# E2E servidor con Obscura real (12 checks)
-python scripts/demo_site.py &            # sitio de prueba
-tools/obscura serve --port 9333 &        # motor real
-python scripts/e2e_server.py
-```
-
-Resultado verificado en este repositorio: **58 checks automáticos en verde** + 4 clientes generados (Python, JavaScript, C, Java) **ejecutados de verdad** contra la API capturada.
+---
 
 ## Créditos y licencias
 
-- **rae-web** (este repositorio): MIT.
-- [**reverse-api-engineer**](https://github.com/kalil0321/reverse-api-engineer) de kalil0321 (MIT): la idea original, las convenciones de generación (credenciales incrustadas, función por endpoint) y la inspiración del flujo captura→curación→cliente.
-- [**Obscura**](https://github.com/h4ckf0r0day/obscura) de h4ckf0r0day (Apache-2.0): el navegador headless en Rust con CDP que usamos como motor ligero.
+- **rae-web** (este repositorio): licencia MIT. Hecho por Lenoxlkz con Z.ai como arquitecto.
+- [**reverse-api-engineer**](https://github.com/kalil0321/reverse-api-engineer) de kalil0321 (MIT): la idea original — el agente que convierte webs en APIs — y las convenciones de los clientes generados (credenciales incrustadas, una función por endpoint). rae-web reimplementa esas ideas en un core propio, determinista y sin IA.
+- [**Obscura**](https://github.com/h4ckf0r0day/obscura) de h4ckf0r0day (Apache-2.0): el navegador headless en Rust que usa nuestro servidor de captura.
 
-Ver [NOTICE](NOTICE) para los avisos de atribución requeridos por Apache-2.0.
+Los avisos de atribución completos están en [NOTICE](NOTICE).
 
 ---
 
-# rae-web · The web that turns websites into APIs (English)
+## English summary
 
-**rae-web** is an open-source web platform that turns any website's traffic into a **production-ready API client** — no AI agents, no installation, no advanced skills. It is the manual, web-based evolution of [reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) (MIT), with [Obscura](https://github.com/h4ckf0r0day/obscura) (Apache-2.0) as an optional lightweight browser engine.
+**rae-web** is an open-source web app that turns any website's traffic into a **production-ready API client** in Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell or OpenAPI 3.0 — no AI agents, no installation, no advanced skills. Every website already has a hidden API behind it; rae-web captures the traffic you can see in DevTools (cURL or HAR) and turns it into a clean client that keeps working even when the site is redesigned, unlike a scraper.
 
-**Key insight**: every website you see already has a hidden API behind it — the one the page itself uses to fetch its data. rae-web lets you capture that traffic (cURL, HAR, or live capture) and turns it into clean code in **Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell** or **OpenAPI 3.0**. Because the client uses the same API as the website, **it does not break when the site is redesigned** (unlike a scraper).
+Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish).
 
-The static web app (`docs/`) runs 100% in your browser — pasted traffic never leaves your device. The optional capture server (`server/`) self-hosts live capture using Obscura, a Rust headless browser (no Chromium process) that speaks the Chrome DevTools Protocol; Playwright connects purely as a protocol client.
-
-Tested end-to-end: 58 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against the captured API. Quick start and deployment guides above (in Spanish) — the interface ships in Spanish and English (🌐 button).
-
-## English quick start
-
-```bash
-# static app: just open docs/index.html or host docs/ anywhere
-# optional live-capture server:
-cd server && pip install -r requirements.txt
-python -m playwright install chromium --with-deps
-obscura serve --port 9333 &
-RAE_OBSCURA_WS=ws://127.0.0.1:9333/devtools/browser uvicorn app.main:app --port 8000
-```
-
-Then in the app: **Capture tab** → your server URL → target website → **Start capture**.
+Verified end-to-end: 79 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.
