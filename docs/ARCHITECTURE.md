@@ -16,7 +16,7 @@ rae-web tiene dos partes desacopladas que se pueden usar por separado:
 │        │               │                │                         │
 │        └───────────────┴────────┬───────┘                         │
 │                                ▼                                 │
-│                   core compartido (app/js/core/)                  │
+│                   core compartido (docs/js/core/)                  │
 │         model.js · parsers.js · codegen.js · zip.js              │
 │         (determinista, sin IA, sin dependencias, testeado)        │
 └──────────────────────────────────────────────────────────────────┘

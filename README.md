@@ -35,8 +35,8 @@
 
 ### Solo la web (no necesitas nada más)
 
-1. Descarga este repositorio o solo la carpeta [`app/`](app/).
-2. Abre `app/index.html` en tu navegador — **o publícala en cualquier hosting estático** (GitHub Pages, Netlify, Vercel, un servidor nginx…).
+1. Descarga este repositorio o solo la carpeta [`docs/`](docs/).
+2. Abre `docs/index.html` en tu navegador — **o publícala en cualquier hosting estático** (GitHub Pages, Netlify, Vercel, un servidor nginx…).
 3. No hay paso 3. La web funciona 100% en tu dispositivo: el tráfico que pegas **nunca sale de tu navegador**.
 
 ### Con captura en vivo (opcional, autoalojado)
@@ -88,7 +88,7 @@ Una web estática no puede ejecutar un navegador. Para eso existe el **servidor 
 
 ## Despliegue
 
-- **La web** (`app/`) es 100% estática: GitHub Pages, Netlify, Vercel, nginx, o `python -m http.server`. Ver [docs/DEPLOY.md](docs/DEPLOY.md).
+- **La web** (`docs/`) es 100% estática: GitHub Pages, Netlify, Vercel, nginx, o `python -m http.server`. Ver [docs/DEPLOY.md](docs/DEPLOY.md).
 - **El servidor** (`server/`) incluye `Dockerfile` y `docker-compose.yml` (Obscura + FastAPI). Ver [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## API del servidor de captura
@@ -140,14 +140,14 @@ Ver [NOTICE](NOTICE) para los avisos de atribución requeridos por Apache-2.0.
 
 **Key insight**: every website you see already has a hidden API behind it — the one the page itself uses to fetch its data. rae-web lets you capture that traffic (cURL, HAR, or live capture) and turns it into clean code in **Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell** or **OpenAPI 3.0**. Because the client uses the same API as the website, **it does not break when the site is redesigned** (unlike a scraper).
 
-The static web app (`app/`) runs 100% in your browser — pasted traffic never leaves your device. The optional capture server (`server/`) self-hosts live capture using Obscura, a Rust headless browser (no Chromium process) that speaks the Chrome DevTools Protocol; Playwright connects purely as a protocol client.
+The static web app (`docs/`) runs 100% in your browser — pasted traffic never leaves your device. The optional capture server (`server/`) self-hosts live capture using Obscura, a Rust headless browser (no Chromium process) that speaks the Chrome DevTools Protocol; Playwright connects purely as a protocol client.
 
 Tested end-to-end: 58 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against the captured API. Quick start and deployment guides above (in Spanish) — the interface ships in Spanish and English (🌐 button).
 
 ## English quick start
 
 ```bash
-# static app: just open app/index.html or host app/ anywhere
+# static app: just open docs/index.html or host docs/ anywhere
 # optional live-capture server:
 cd server && pip install -r requirements.txt
 python -m playwright install chromium --with-deps

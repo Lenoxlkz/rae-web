@@ -23,7 +23,7 @@ import io
 
 from playwright.sync_api import sync_playwright
 
-APP_DIR = "/home/z/my-project/repo/app"
+APP_DIR = "/home/z/my-project/repo/docs"
 SHOTS = "/home/z/my-project/download/e2e-ui"
 PORT = 8923
 

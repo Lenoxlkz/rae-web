@@ -23,7 +23,7 @@ import urllib.request
 API = "http://127.0.0.1:8000"
 DEMO = "http://127.0.0.1:8901/"
 WORK = "/home/z/my-project/download/e2e-server"
-CORE = "/home/z/my-project/repo/app/js/core"
+CORE = "/home/z/my-project/repo/docs/js/core"
 
 os.makedirs(WORK, exist_ok=True)
 

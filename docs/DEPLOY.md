@@ -1,19 +1,18 @@
 # Despliegue
 
-## La web (app/)
+## La web (docs/)
 
 Es 100% estática. Cualquiera de estas opciones sirve:
 
 ### GitHub Pages
 ```bash
 # en tu fork: Settings → Pages → Branch: main → / (root) o /docs
-# o mueve app/ a docs/ si quieres la raíz del repo para el código
 ```
 
 ### Netlify / Vercel
-Arrastra la carpeta `app/` a netlify.com/drop, o:
+Arrastra la carpeta `docs/` a netlify.com/drop, o:
 ```bash
-npx vercel deploy app/ --prod
+npx vercel deploy docs/ --prod
 ```
 
 ### nginx
@@ -21,7 +20,7 @@ npx vercel deploy app/ --prod
 server {
   listen 80;
   server_name rae.tudominio.com;
-  root /var/www/rae-web/app;
+  root /var/www/rae-web/docs;
   index index.html;
 }
 ```
