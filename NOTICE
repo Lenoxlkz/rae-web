@@ -1,0 +1,28 @@
+NOTICE — rae-web
+
+Este producto incluye software desarrollado por terceros:
+
+1. reverse-api-engineer
+   Copyright (c) 2025 kalil0321 (https://github.com/kalil0321/reverse-api-engineer)
+   Licencia: MIT
+   Uso en rae-web: inspiración del flujo captura→curación→generación y de las
+   convenciones de clientes generados (credenciales incrustadas para ejecución
+   con cero configuración, una función por endpoint, README por paquete).
+   rae-web NO incluye código fuente de reverse-api-engineer; reimplementa las
+   ideas en un core propio (app/js/core/) determinista y sin IA.
+
+2. Obscura
+   Copyright h4ckf0r0day (https://github.com/h4ckf0r0day/obscura)
+   Licencia: Apache License 2.0
+   Uso en rae-web: motor de navegador headless opcional del servidor de
+   captura (server/). rae-web NO redistribuye el binario de Obscura: el
+   Dockerfile/usuario lo descargan de sus releases oficiales. Cuando se
+   despliega con Obscura, se aplican los términos Apache-2.0:
+   http://www.apache.org/licenses/LICENSE-2.0
+
+3. Playwright (Microsoft, Apache-2.0) — usado solo como cliente del protocolo
+   CDP en el servidor de captura. FastAPI/Starlette (BSD-3), uvicorn (BSD-3),
+   Pydantic (MIT). El icono de la app es obra original de este repositorio.
+
+Los archivos generados por rae-web (clientes API) pertenecen a quien los
+generó; se generan a partir del tráfico que el propio usuario captura.

@@ -1,0 +1,21 @@
+version: "3.9"
+
+services:
+  obscura:
+    image: h4ckf0r0day/obscura:latest
+    command: serve --port 9222
+    ports:
+      - "127.0.0.1:9222:9222"
+    restart: unless-stopped
+
+  rae-server:
+    build: .
+    environment:
+      RAE_OBSCURA_WS: ws://obscura:9222/devtools/browser
+      RAE_ALLOW_PRIVATE: "0"
+      RAE_CAPTURE_TIMEOUT_S: "120"
+    ports:
+      - "8000:8000"
+    depends_on:
+      - obscura
+    restart: unless-stopped
