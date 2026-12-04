@@ -13,19 +13,78 @@ Antes de empezar, conviene tener claro **qué vas a desplegar**:
 
 ## Índice
 
-1. [Opción A · Render (gratis, recomendada, ~10 minutos)](#opción-a--render-gratis-recomendada-10-minutos)
-2. [Problemas comunes en Render y qué hacer](#problemas-comunes-en-render-y-qué-hacer)
-3. [Opción B · Tu propia PC con Docker](#opción-b--tu-propia-pc-con-docker)
-4. [Opción C · Cualquier VPS (servidor virtual)](#opción-c--cualquier-vps-servidor-virtual)
-5. [Opción D · Sin Docker, solo Python](#opción-d--sin-docker-solo-python)
-6. [Opción E · Tu propio móvil con PocketHost (IP residencial)](#opción-e--tu-propio-móvil-con-pockethost-ip-residencial)
+1. [Opción A · Captura en el propio móvil con eruda (sin servidor, la más fácil)](#opción-a--captura-en-el-propio-móvil-con-eruda-sin-servidor-la-más-fácil)
+2. [Opción B · Render (gratis, ~10 minutos)](#opción-b--render-gratis-10-minutos)
+3. [Problemas comunes en Render y qué hacer](#problemas-comunes-en-render-y-qué-hacer)
+4. [Opción C · Tu propia PC con Docker](#opción-c--tu-propia-pc-con-docker)
+5. [Opción D · Cualquier VPS (servidor virtual)](#opción-d--cualquier-vps-servidor-virtual)
+6. [Opción E · Sin Docker, solo Python](#opción-e--sin-docker-solo-python)
 7. [Conectar la web con tu servidor](#conectar-la-web-con-tu-servidor)
 8. [Variables que puedes ajustar](#variables-que-puedes-ajustar)
 9. [Cuánto cuesta / límites del plan gratis](#cuánto-cuesta--límites-del-plan-gratis)
 
 ---
 
-## Opción A · Render (gratis, recomendada, ~10 minutos)
+## Opción A · Captura en el propio móvil con eruda (sin servidor, la más fácil)
+
+**¿Qué es?** Una forma de capturar las peticiones de cualquier sitio web **desde tu propio celular, sin PC, sin instalar nada y sin desplegar ningún servidor**. Usamos **[eruda-plus](https://github.com/masgzy/eruda-plus)** (basado en [eruda](https://github.com/liriliri/eruda)), una consola de desarrollador para la web móvil que se abre con un marcador (bookmarklet).
+
+**Por qué va primero:** es la vía con menos pasos y menos piezas que pueden fallar — no hay cuenta que crear, ni servidor que desplegar, ni despertares de servicios dormidos. Instalas el marcador una vez (un minuto) y capturas en cualquier web, siempre. Y como es tu propio Chrome el que navega, **las peticiones salen con tus cookies y tu IP** — la misma que la web espera de ti.
+
+**Cuándo no te basta:** si necesitas que **rae-web capture solo** (sin que tú navegues) o capturas automáticas y recurrentes, esa es la pestaña **Capturar** con el servidor (opciones B-E). Para conseguir el tráfico una vez y generar tu cliente, eruda es todo lo que necesitas.
+
+### Paso 1 · Crear el marcador (solo una vez)
+
+Este paso se hace **una sola vez**. Después, el marcador sirve para cualquier sitio web.
+
+1. Copia este código completo:
+
+   ```
+   javascript:(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/gh/masgzy/eruda-plus@main/dist/eruda.js';s.onload=function(){eruda.init();};document.body.appendChild(s);})();
+   ```
+
+2. En Chrome, entra a cualquier página y guárdala en **favoritos** (⋮ → estrella).
+3. Ve a **Favoritos**, edita el que acabas de guardar:
+   - **Nombre:** `eruda`
+   - **URL:** borra todo y pega el código.
+4. Guarda.
+
+### Paso 2 · Capturar las peticiones
+
+1. Entra al sitio web que quieres usar.
+2. Toca la barra de direcciones y escribe `eruda`.
+3. Elige la opción con el **icono de estrella** (tu favorito), **no** la búsqueda de Google.
+4. Aparece el panel de DevTools (botón flotante con engranaje).
+5. Abre la pestaña **Network**.
+6. Navega un poco por el sitio: entra a un manga, a un capítulo, haz una búsqueda… lo que quieras que haga tu API.
+7. Verás las solicitudes aparecer en la lista de **Network**.
+
+### Paso 3 · Exportar el HAR
+
+1. En el panel Network, toca el filtro **Fetch/XHR** (así quedan solo las peticiones de la API).
+2. Toca el **botón de descarga** para exportar el archivo **HAR**.
+3. ¡Listo! Ya tienes tu archivo `.har`.
+
+> Alternativa: toca una petición específica y usa **Copy as cURL** para pegarla directamente en la pestaña cURL de rae-web.
+
+### Paso 4 · Usarlo en rae-web
+
+Sube el archivo HAR (o pega el cURL) en https://lenoxlkz.github.io/rae-web/ → pestaña **HAR** (o **cURL**) → genera tu cliente de API, listo para conectar con el plugin y la app consumidora. Todo se procesa dentro de tu propio navegador; tus tokens y cookies no salen de tu dispositivo.
+
+### Si algo falla
+
+| Problema | Solución |
+| --- | --- |
+| No aparece el panel | Ese sitio bloquea scripts externos (CSP). Prueba con un navegador que tenga DevTools, como Lemur. |
+| Faltan peticiones | eruda solo ve lo que pasa **después** de abrirlo. Si recargas la página, se cierra: vuelve a tocar el favorito y repite la acción. |
+| Faltan cookies de sesión | Las cookies HttpOnly no son visibles desde un script. Es una limitación del método. |
+| Toqué el favorito y no pasó nada | Seguramente tocaste la búsqueda de Google. Elige la sugerencia con la estrella. |
+
+> **Si un sitio desconfía de tu IP**, el navegador de esta opción es el tuyo: la captura sale por tu IP residencial/móvil con tu sesión real, que es justo lo que el sitio espera ver.
+
+---
+
+## Opción B · Render (gratis, ~10 minutos)
 
 **¿Qué es Render?** Un servicio de nube donde subes un programa y te dan una dirección de internet para usarlo. Tiene un plan gratuito perfecto para uso personal: el servidor "duerme" si nadie lo usa 15 minutos y despierta solo cuando lo llamas (tarda unos segundos en despertar).
 
@@ -118,14 +177,14 @@ No es un error: es la protección anti-abuso funcionando. El servidor rechaza ca
 Solo para desarrollo: en Render entra a tu servicio → **Environment** → añade la variable `RAE_ALLOW_PRIVATE` = `1` → **Save** (se reconstruye en un momento). Úsalo con cabeza: es un agujero de seguridad si tu servidor es público.
 
 **Captura una web pero no aparecen llamadas.**
-Algunas webs cargan sus datos tarde o por WebSockets (chats, cotizaciones en vivo). Sube el tiempo de espera: en la pestaña Capturar de la web no hay control todavía, pero puedes llamar a la API directamente con `wait_ms` mayor (ej. 8000). Las webs que dependen 100% de WebSockets quedan fuera del alcance por ahora.
+Algunas webs cargan sus datos tarde o por WebSockets (chats, cotizaciones en vivo). Sube el tiempo de espera: en la pestaña Capturar de la web no hay control todavía, pero puedes llamar a la API directamente con `wait_ms` mayor (ej. 8000). Las webs que dependen 100% de WebSockets quedan fuera del alcance por ahora. Si solo necesitas el tráfico una vez, la [Opción A (eruda)](#opción-a--captura-en-el-propio-móvil-con-eruda-sin-servidor-la-más-fácil) no tiene ese problema: lo que ves en Network es lo que hay.
 
 **Quiero borrar todo.**
 En Render: tu servicio → **Settings** → abajo del todo **Delete**. En GitHub: tu fork → Settings → Delete repository. No queda nada atrás.
 
 ---
 
-## Opción B · Tu propia PC con Docker
+## Opción C · Tu propia PC con Docker
 
 **Necesitas:** una PC con [Docker Desktop](https://www.docker.com/products/docker-desktop/) instalado (Windows/Mac/Linux) y la PC encendida mientras lo uses. Ventaja: gratis e ilimitado; desventaja: solo sirve mientras tu PC esté encendida y en la misma red.
 
@@ -147,7 +206,7 @@ curl http://localhost:8000/api/health
 
 Desde tu teléfono, y estando en la misma red Wi-Fi que la PC, usa `http://IP-DE-TU-PC:8000` (averigua la IP con `ipconfig` en Windows o `ifconfig`/`ip a` en Mac/Linux; por ejemplo `http://192.168.1.50:8000`).
 
-## Opción C · Cualquier VPS (servidor virtual)
+## Opción D · Cualquier VPS (servidor virtual)
 
 **Necesitas:** un servidor Linux alquilado (DigitalOcean, Hetzner, Vultr… desde ~$4/mes) con Docker instalado y acceso por SSH.
 
@@ -160,7 +219,7 @@ docker compose up -d          # arranca en el puerto 8000
 
 Apunta tu dominio o simplemente usa `http://IP-DEL-VPS:8000`. Para HTTPS, ponle delante un proxy como Caddy (dos líneas de configuración) o usa Cloudflare Tunnel. Es la opción más estable (nunca se duerme), pero cuesta dinero y requiere mantener el VPS.
 
-## Opción D · Sin Docker, solo Python
+## Opción E · Sin Docker, solo Python
 
 **Necesitas:** Python 3.11 o superior instalado. Es la vía para desarrolladores o para probar en tu máquina sin instalar Docker:
 
@@ -179,109 +238,7 @@ sh docker/start.sh        # arranca Obscura si existe + la API en el puerto 8000
 
 O más directo, saltándote el script: `uvicorn app.main:app --host 0.0.0.0 --port 8000` (con `RAE_OBSCURA_WS` apuntando a tu Obscura si lo levantaste aparte).
 
----
-
-## Opción E · Tu propio móvil con PocketHost (IP residencial)
-
-**Necesitas:** un móvil Android 10 (o superior) de 64 bits, y la app [PocketHost](https://github.com/Kehn-Marv/pockethost) instalada. Nada más: este servidor para PocketHost es 100% biblioteca estándar de Python, no instala ni compila nada.
-
-**Qué problema resuelve:** Render (y cualquier nube) sale a internet con una IP de datacenter, y algunos sitios las tratan con desconfianza: desafíos que se recargan solos, baneos temporales, muros. Tu móvil sale por la IP de tu operador (residencial/móvil), que es justo el tipo de IP que esos sitios consideran "gente normal". Las capturas que hace el servidor en tu móvil salen por tu IP.
-
-**La parte honesta — qué puede y qué no puede hacer en el móvil** (Android sin root no permite Docker ni ejecutar binarios, y PocketHost solo corre Python puro):
-
-| Función | En PocketHost |
-|---|---|
-| Modo rápido con motor `http` (sin navegador: descarga la página y sus recursos con cabeceras reales de Chrome) | ✅ Sí — y sale por la IP de tu móvil |
-| Interfaz web completa (Curar, generar código, proyectos) | ✅ Sí (la sirve el propio servidor) |
-| Modo interactivo (navegador embebido, pasar desafíos a mano) | ❌ No — Chrome no puede ejecutarse en Android sin root |
-| Ejecutar JavaScript del sitio | ❌ No — para muros con desafío activo, inyecta cookies (abajo) |
-| WebSocket de la vista embebida | ❌ No (solo lo usa el interactivo) |
-
-### Los pasos, uno a uno
-
-1. **Instala PocketHost en el móvil.** Entra a https://github.com/Kehn-Marv/pockethost → **Releases** y descarga el APK firmado (Android pedirá autorizar "instalar apps de fuentes desconocidas" la primera vez; es normal). PocketHost está en versión 0.1.0: funciona, pero es joven.
-2. **Trae este proyecto al móvil.** PocketHost importa proyectos desde ZIP, carpeta o repositorio Git (GitHub, GitLab, Gitea, Forgejo, Bitbucket). Lo más simple:
-   - En GitHub, este repo → botón verde **Code** → **Download ZIP**.
-   - PocketHost → **Projects** → **New** → importa ese ZIP.
-3. **Abre el proyecto.** PocketHost lee el `pockethost.yaml` que está en la raíz del repo (puerto 8100, health en `/api/health`, volumen `data` para las cookies). No pedirá instalar paquetes: no tiene ninguno.
-4. **Deploy → Start.** La primera vez Android te pedirá activar el **Modo hosting** (la app corre en segundo plano con una notificación permanente): acéptalo, y si te ofrece excluir la app de la optimización de batería, acéptalo también (si no, Android la dormirá y el servidor se caerá).
-5. **Comprueba que está vivo.** El proyecto muestra **Running** y su URL local (`http://127.0.0.1:8100/`). Si abres esa URL en el navegador del propio móvil verás la web de rae-web servida desde tu teléfono.
-6. **Conecta la web al servidor** (sigue en "Conectar la web con tu servidor", abajo):
-   - Si usas la web **en el mismo móvil**: URL del servidor = `http://127.0.0.1:8100`.
-   - Si usas la web desde otro dispositivo de tu Wi-Fi: PocketHost → **Sharing** → **Local network** → te da una URL HTTPS con token de acceso; esa es la que pones en la web.
-   - Para alcanzarlo desde internet (fuera de casa), PocketHost ofrece URLs públicas a través de un **relay** autoalojado en un servidor pequeño con IP pública (guía en `docs/RELAY.md` del proyecto PocketHost).
-7. **Captura como siempre:** pestaña **Capturar** → URL del sitio → **Iniciar captura**. Las llamadas entran a **Curar** y sigues el flujo normal.
-
-### Sitios con Cloudflare: inyecta las cookies (cf_clearance)
-
-Sin JavaScript, un desafío de Cloudflare no se puede pasar solo. El truco: pásalo una vez en el navegador de tu móvil y regálasela al servidor.
-
-1. En el Chrome del móvil, entra al sitio y pasa el desafío como siempre (check "no soy un robot" o el muro completo).
-2. Exporta las cookies del sitio con una extensión tipo *Get cookies.txt* / *Cookie editor*.
-3. Inyéctalas al servidor (este ejemplo es para la URL local; desde PC usa la URL del gateway/relay):
-   ```bash
-   curl -X POST http://127.0.0.1:8100/api/cookies \
-     -H "Content-Type: application/json" \
-     -d '{"domain":"zonatmo.net","user_agent":"<el User-Agent de tu Chrome móvil>","cookies":[{"name":"cf_clearance","value":"PÉGALA-AQUÍ","path":"/"}]}'
-   ```
-   - **El `user_agent` importa:** Cloudflare ata `cf_clearance` al User-Agent con el que se pasó el desafío. Si tu servidor usara su UA por defecto (Chrome de escritorio) y la cookie salió de tu Chrome móvil, el sitio la rechazaría. Con `user_agent` le dices al motor qué UA usar para ese dominio.
-4. A partir de aquí, las capturas de ese dominio llevan las cookies automáticamente. Se guardan en el volumen `data` y **sobreviven a reinicios y despliegues**.
-   - Ver dominios guardados: `GET /api/cookies` · Borrar un dominio: `DELETE /api/cookies/<dominio>`.
-   - `cf_clearance` caduca (normalmente en días/semanas): si el muro vuelve, repite del paso 1 al 3.
-
-> Recordatorio útil: si el sitio bloquea a Render por su IP de datacenter, este servidor en tu móvil es la vía limpia — y puedes tener ambos: Render para cuando sí responde, PocketHost para cuando se pone quisquilloso con la IP.
-
-### Problemas de PocketHost y su solución
-
-#### El despliegue se queda en "Reintentando..." con `CANNOT LINK EXECUTABLE ... libpocketpython.so: can't enable GNU RELRO protection ... Out of memory`
-
-Este error **no es culpa de tu proyecto** y **no lo causa la memoria que pusiste en el manifiesto** (ni `memoryMb: 256` ni otro valor lo arregla ni lo empeora). Lo que falla es el *lanzador nativo* de PocketHost (el ejecutable que arranca Python), y falla **antes de ejecutar una sola línea de tu código**: el enlazador de Android no logra aplicar la protección RELRO a su binario y aborta el arranque.
-
-El "Out of memory" del mensaje es **engañoso** (el mismo texto aparece documentado en otros proyectos nativos de Android, p. ej. ffmpeg-kit y Termux, donde resultó no ser falta de RAM). Las causas reales conocidas, en orden de probabilidad:
-
-1. **El proceso se apagó solo antes del crash (tu caso).** Eso apunta al *memory killer* de Android: "la primera vez arrancó bien, luego se apagó y se detuvo" es el síntoma clásico de Android matando el proceso del workload por presión de memoria del sistema, no de un error del proyecto. Cuando PocketHost intenta relanzarlo, el teléfono sigue ahogado y el enlazador ya no encuentra memoria libre ni para arrancar el lanzador (que apenas pesa unos KB), y de ahí el `Out of memory` del RELRO. Los reintentos cada vez más espaciados (1.8 s → 2.3 s → 7 s → ...) son la estrategia normal de *back-off*; no es que "se trabe", es que está esperando más entre intento e intento porque los anteriores fallaron.
-2. **Falta de RAM libre real** (móvil con poca memoria o muchas apps en segundo plano). Cierra apps, reinicia el móvil y reintenta.
-3. **Kernel de 16 KB de tamaño de página** (móviles con Android 15+ y kernel moderno). El lanzador de PocketHost 0.1.0 ya está compilado con alineación de 16 KB, así que esto es menos probable, pero si tu móvil es de esos y nada más funciona, es la causa a investigar (en ffmpeg-kit ese mismo error era exactamente esto: un segmento RELRO desalineado, no RAM).
-4. **Bug del propio PocketHost 0.1.0 en arm64 físico.** Su documentación de pruebas (TESTING.md) solo registra pruebas en **emulador x86_64**; tu teléfono físico arm64 es territorio menos probado. Con 3 días de vida y cero issues en GitHub, puede que seas el primero en reportarlo.
-
-**Qué hacer, en orden:**
-
-1. **Reinicia el móvil** (libera la memoria que el linker no encontraba; el RELRO de arranque casi siempre vuelve a funcionar) y arranca el proyecto de nuevo. Si vuelve a morir al rato, ve al punto 3.
-2. **Reduce la presión de memoria:** cierra apps pesadas, quita el proyecto de la pantalla de "recientes" (o congélalo si tu ROM lo permite) y verifica que PocketHost está exenta de optimización de batería (Android → Ajustes → Batería → Sin restricciones para PocketHost).
-3. **Reporta el fallo a PocketHost:** en GitHub → **Issues** → **New issue**, pega los logs completos (los que empiezan `CANNOT LINK EXECUTABLE ... RELRO ... Out of memory`) y añade tu modelo de móvil, versión de Android y si el kernel es de 16 KB (`adb shell getconf PAGESIZE` → `16384` lo confirma). Es un fallo del lanzador de la app, no de tu proyecto; con tu reporte pueden corregirlo (y probablemente ya hay un APK más nuevo: mira **Releases**).
-4. **Mientras tanto, plan B en el mismo móvil: Termux.** Todo este proyecto también corre en [Termux](https://termux.dev) (Python puro, sin root):
-   ```bash
-   pkg install python git
-   git clone https://github.com/TU-USUARIO/rae-web.git && cd rae-web
-   PORT=8100 python main.py
-   ```
-   Misma ventaja de IP residencial, mismo `main.py`, mismas cookies de Cloudflare en `data/`. Diferencias: no hay health check automático ni reinicio (si Android mata el proceso, lo relanzas tú), y hay que darle a Termux el permiso *Wakelock* (botón *Acquire wakelock* en la notificación) para que Android no lo duerma. Para que sobreviva al cierre de la app, ejecútalo dentro de `tmux` (`pkg install tmux`) o con `termux-wake-lock` activado.
-
-#### La URL "Este dispositivo" (`http://127.0.0.1:8100`) no funciona
-
-- Si el proyecto está **detenido o reintentando** (el caso del error RELRO de arriba): no hay nada escuchando en el 8100. Arranca el proyecto primero.
-- Si el proyecto está **Running** y aun así no abre: la URL solo funciona **en el navegador del propio móvil** (127.0.0.1 = "este dispositivo"). Desde otro dispositivo usa la URL de **Sharing → Local network**.
-- El propio PocketHost avisa: *todos* los workloads son alcanzables por otras apps del teléfono en los puertos loopback. Eso incluye a otras apps, no solo a tu navegador: cualquier app del móvil podría hablar con el servidor. Por eso este proyecto escucha en loopback y el gateway con token es la única puerta a la LAN.
-
-#### La URL "Local Network" (`https://192.168.x.x:9443`) no funciona
-
-Tres cosas distintas se mezclan aquí; compruébalas en este orden:
-
-1. **Falta el token (lo más común).** El gateway de LAN de PocketHost **exige un token de acceso en cada petición HTTP**: sin él responde `401`, y la web no puede hablar con el servidor. PocketHost lo muestra en **Sharing → Local network**. Desde la versión de la web que publica este repo, pégalo junto a la URL en *URL del servidor de captura*, separado por `#`:
-   ```
-   https://192.168.40.189:9443#EL-TOKEN-QUE-TE-DIO-POCKETHOST
-   ```
-   La web lo manda automáticamente como cabecera `X-PocketHost-Token` en cada llamada (health, start, poll). El token se queda en tu navegador (`localStorage`) y solo viaja hacia tu móvil.
-   - Comprobación rápida desde una terminal del PC: `curl -k -H "X-PocketHost-Token: EL-TOKEN" https://192.168.40.189:9443/api/health` → debe devolver `{"ok":true,...}`.
-2. **Certificado autofirmado.** El gateway usa un certificado firmado por el propio móvil, así que el navegador muestra un aviso la primera vez. Acepta el riesgo (es tu móvil) comparando la huella que muestra el navegador con la que PocketHost enseña en **Sharing** si quieres estar seguro. Nota: la web publicada (HTTPS) no puede llamar a un `https://` con cert autofirmado sin aceptarlo antes — si te bloquea, abre la URL del gateway una vez en otra pestaña, acepta el aviso, y vuelve.
-3. **Proyecto parado.** Si el workload no está en estado RUNNING, el gateway responde `503 Service Unavailable` aunque el token sea correcto. Arranca el proyecto primero.
-4. **Móvil y PC en la misma red.** La IP `192.168.40.189` solo es alcanzable desde la misma Wi-Fi (o VPN) del móvil. Si estás en otra red o con datos móviles, usa el relay público o espera a llegar a casa.
-
-> El modo interactivo (navegador embebido) **no funciona vía gateway LAN** en PocketHost 0.1.0: el gateway exige el token por cabecera, y los WebSockets del navegador no pueden mandar cabeceras. Usa el modo **Rápido**, o abre la web directamente en `http://127.0.0.1:8100` en el propio móvil (ahí todo funciona, sin gateway).
-
-### ¿Y si quiero el navegador interactivo de verdad?
-
-El interactivo necesita Chrome; Chrome necesita un PC, Docker o VPS (opciones A-D). En servidores Linux (Docker/VPS) puedes además probar el **modo headed**: la variable `RAE_INTERACTIVE_HEADED=1` abre Chrome con pantalla virtual Xvfb — Cloudflare Turnstile a veces entra en un bucle de recargas cuando detecta señales de headless, y con Xvfb el Chrome es de ventana de verdad. Consume algo más de memoria: en el plan free de Render (512 MB) conviene dejarlo apagado; en Docker/VPS con 1 GB+ va bien. La imagen Docker ya trae Xvfb instalado.
+> **¿Quieres el navegador interactivo de verdad?** El interactivo necesita Chrome; Chrome necesita un PC, Docker o VPS (opciones C-E). En servidores Linux (Docker/VPS) puedes además probar el **modo headed**: la variable `RAE_INTERACTIVE_HEADED=1` abre Chrome con pantalla virtual Xvfb — Cloudflare Turnstile a veces entra en un bucle de recargas cuando detecta señales de headless, y con Xvfb el Chrome es de ventana de verdad. Consume algo más de memoria: en el plan free de Render (512 MB) conviene dejarlo apagado; en Docker/VPS con 1 GB+ va bien. La imagen Docker ya trae Xvfb instalado.
 
 ---
 
@@ -292,8 +249,6 @@ Sea cual sea la opción que elegiste, el último paso es el mismo:
 1. Abre la web de rae-web (la publicada o tu copia).
 2. Pestaña **Capturar** → en *URL del servidor de captura* escribe la dirección de TU servidor:
    - Render: `https://rae-web-capture-xxxx.onrender.com`
-   - PocketHost (misma web y servidor en tu móvil): `http://127.0.0.1:8100`
-   - PocketHost compartido en Wi-Fi: la URL HTTPS con token que te da **Sharing** → **Local network**, pegada como `https://192.168.40.189:9443#EL-TOKEN` (el token va tras una `#`; la web lo manda sola en cada petición)
    - PC local: `http://192.168.1.XX:8000` (desde el móvil, misma Wi-Fi)
    - VPS: `http://tu-ip:8000` o tu dominio
 3. Pon la web a capturar → **Iniciar captura** → espera → **Actualizar**.
@@ -316,18 +271,16 @@ Todas son opcionales; los valores por defecto sirven para el 99% de los casos. E
 | `RAE_OBSCURA_WS` | (auto) | Dónde está el motor Obscura; el script de arranque lo configura solo |
 | `RAE_INTERACTIVE_HEADED` | `0` | `1` = Chrome interactivo con pantalla virtual Xvfb (anti-bucle de Turnstile; pide más RAM; Docker/VPS ya traen Xvfb) |
 
-En el servidor de PocketHost (opción E) las variables son otras y van en el `main.py` de la raíz: `RAE_HTTP_MAX_ASSETS` (máximo de recursos por captura, 40 por defecto) y `RAE_ALLOW_PRIVATE` (mismo sentido que arriba).
-
 ## Cuánto cuesta / límites del plan gratis
 
-| | Render free | PocketHost en tu móvil | Docker en tu PC | VPS |
+| | eruda (Opción A) | Render free | Docker en tu PC | VPS |
 |---|---|---|---|---|
 | Precio | $0 | $0 | $0 | ~$4-6/mes |
-| Duerme tras 15 min sin uso | Sí (despierta en ~1 min) | No (mientras el Modo hosting esté activo) | No | No |
-| IP de salida | Datacenter (algunos sitios la castigan) | Residencial/móvil (la mejor posible) | La de tu casa | Datacenter |
-| Interactivo (navegador embebido) | Sí | No (sin Chrome en Android) | Sí | Sí |
-| RAM | 512 MB | La de tu móvil | La de tu PC | La que contrates |
-| Ideal para | Probar y uso personal | Sitios quisquillosos con la IP | Uso en casa | Uso serio/compartido |
+| Duerme tras 15 min sin uso | — (no hay servidor) | Sí (despierta en ~1 min) | No | No |
+| IP de salida | La tuya (residencial/móvil) | Datacenter (algunos sitios la castigan) | La de tu casa | Datacenter |
+| Interactivo (navegador embebido) | — (no aplica: navegas tú) | Sí | Sí | Sí |
+| Requisitos | Chrome/Edge del móvil | Cuenta de GitHub + Render | Docker en la PC | Servidor alquilado |
+| Ideal para | Conseguir el tráfico una vez, sin instalar nada | Capturas automáticas sin PC | Uso en casa | Uso serio/compartido |
 
 ---
 

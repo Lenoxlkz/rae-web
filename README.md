@@ -1,6 +1,6 @@
 # rae-web · La web que convierte webs en APIs
 
-[![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]() [![Pruebas](https://img.shields.io/badge/verificado-79%20checks-brightgreen)]()
+[![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]() [![Pruebas](https://img.shields.io/badge/verificado-72%20checks-brightgreen)]()
 
 **¿Para qué sirve?** Para que cualquier persona —sin saber programar ni tener una PC— pueda tomar los datos que una web ya usa por dentro y convertirlos en un **programa cliente listo para usar** en Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell o como documento OpenAPI.
 
@@ -18,8 +18,8 @@ Es software libre (MIT), inspirado en [reverse-api-engineer](https://github.com/
 2. [Cómo conseguir el tráfico de una web (guía completa)](#cómo-conseguir-el-tráfico-de-una-web-guía-completa)
    - [En PC con Chrome, Brave, Edge o Vivaldi](#en-pc-con-chrome-brave-edge-o-vivaldi)
    - [En Mac con Safari](#en-mac-con-safari)
-   - [En Android con Chrome](#en-android-con-chrome)
-   - [En Android con Kiwi o Lemur (la vía fácil)](#en-android-con-kiwi-o-lemur-la-vía-fácil)
+   - [En Android con Chrome: eruda, el marcador mágico (sin PC)](#en-android-con-chrome-eruda-el-marcador-mágico-sin-pc)
+   - [En Android con Kiwi o Lemur (plan B)](#en-android-con-kiwi-o-lemur-plan-b)
    - [¿cURL o HAR? ¿Cuál uso?](#curl-o-har-cuál-uso)
 3. [Los 4 pasos de rae-web](#los-4-pasos-de-rae-web)
 4. [La captura en vivo y el servidor (qué son y cuándo los necesitas)](#la-captura-en-vivo-y-el-servidor-qué-son-y-cuándo-los-necesitas)
@@ -67,24 +67,54 @@ Una vez abiertas las herramientas:
 2. Menú **Desarrollo** → **Mostrar inspector web** → pestaña **Red**.
 3. Recarga la página, elige una petición, clic derecho → **Copiar como cURL**.
 
-### En Android con Chrome
+### En Android con Chrome: eruda, el marcador mágico (sin PC)
 
-Chrome de Android no muestra DevTools en pantalla. Tienes tres caminos, del más fácil al más técnico:
+Esta es **la vía recomendada en Android**: capturas las peticiones de cualquier sitio desde tu propio Chrome, **sin PC, sin cables y sin instalar nada**. Se hace con **[eruda-plus](https://github.com/masgzy/eruda-plus)** (basado en [eruda](https://github.com/liriliri/eruda)), una consola de desarrollador para la web móvil que se abre con un marcador (bookmarklet). Vale para Chrome, Edge, Brave, Samsung Internet y cualquier navegador móvil basado en Chromium que soporte marcadores.
 
-1. **Conéctalo a un PC una vez** (cualquier PC con Chrome, aunque no sea tuyo): activa la "Depuración USB" en Opciones de desarrollador del móvil, conéctalo por cable y abre `chrome://inspect` en el Chrome del PC. Verás las pestañas abiertas de tu móvil; pulsa **inspect** y sigue los pasos de la sección de PC (la pestaña Network es igual). Cuando tengas el cURL, cópialo y pégalo en el móvil (mándatelo por Telegram/notas, por ejemplo).
-2. **La vía sin DevTools (la recomendada): usa la captura en vivo de rae-web** con el servidor desplegado (ver [la sección del servidor](#subir-el-servidor-a-internet-render-gratis)). Ahí no necesitas DevTools en absoluto: pones la web que quieres capturar, el servidor la abre por ti y te trae las llamadas. Para algo así fue diseñada la pestaña **Capturar**.
-3. **Firefox de Android** sí puede: menú `⋮` → Ajustes → abajo del todo **"Depuración remota"** activada, y luego también vía `about:debugging` desde un PC con Firefox.
+**Paso 1 · Crea el marcador (una sola vez, un minuto):**
 
-### En Android con Kiwi o Lemur (la vía fácil)
+1. Copia este código completo:
+   ```
+   javascript:(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/gh/masgzy/eruda-plus@main/dist/eruda.js';s.onload=function(){eruda.init();};document.body.appendChild(s);})();
+   ```
+2. En Chrome, entra a cualquier página y guárdala en **favoritos** (⋮ → estrella).
+3. Ve a **Favoritos**, edita el que acabas de guardar: **Nombre:** `eruda` · **URL:** borra todo y pega el código.
+4. Guarda. Ya está: ese favorito ahora abre DevTools en cualquier web.
 
-Si no quieres pelear con cables ni PC, esta es la forma más cómoda de tener DevTools **dentro del propio móvil**:
+**Paso 2 · Captura las peticiones:**
+
+1. Entra al sitio web que quieres usar.
+2. Toca la barra de direcciones y escribe `eruda`. Elige la opción con el **icono de estrella** (tu favorito), **no** la búsqueda de Google.
+3. Aparece el panel de DevTools (botón flotante con engranaje). Abre la pestaña **Network**.
+4. Navega por el sitio — entra a un manga, a un capítulo, haz una búsqueda… lo que quieras que haga tu API — y verás las solicitudes aparecer en la lista.
+
+**Paso 3 · Exporta el HAR (o un cURL):**
+
+1. En el panel Network, toca el filtro **Fetch/XHR** (quedan solo las peticiones de la API).
+2. Toca el **botón de descarga** para exportar el archivo **HAR**. ¡Listo!
+3. Alternativa: toca una petición específica y usa **Copy as cURL** para pegarla directamente en la pestaña cURL de rae-web.
+
+Sube ese HAR (o pega el cURL) en https://lenoxlkz.github.io/rae-web/ y genera tu cliente. Todo se procesa en tu navegador; tus tokens no salen de tu dispositivo. Y como es tu Chrome el que navega, las peticiones salen **con tus cookies, tu sesión y tu IP** — justo lo que la web espera ver.
+
+**Si algo falla:**
+
+| Problema | Solución |
+| --- | --- |
+| No aparece el panel | Ese sitio bloquea scripts externos (CSP). Prueba con un navegador que tenga DevTools, como Lemur. |
+| Faltan peticiones | eruda solo ve lo que pasa **después** de abrirlo. Si recargas la página, se cierra: vuelve a tocar el favorito y repite la acción. |
+| Faltan cookies de sesión | Las cookies HttpOnly no son visibles desde un script. Es una limitación del método. |
+| Toqué el favorito y no pasó nada | Seguramente tocaste la búsqueda de Google. Elige la sugerencia con la estrella. |
+
+### En Android con Kiwi o Lemur (plan B)
+
+Si prefieres DevTools "de verdad" en pantalla (o el sitio bloquea scripts externos y eruda no abre), instala un navegador que los traiga de fábrica:
 
 - **Kiwi Browser** (Chrome con extensiones) y **Lemur Browser** son navegadores Android basados en Chromium que **sí muestran las herramientas de desarrollador en pantalla**.
 - Instala uno de ellos, abre la web que quieres capturar, menú `⋮` → busca **"Herramientas para desarrolladores"** / "DevTools" (en Kiwi: menú ⋮ → abajo; en Lemur: menú lateral o ⋮ según versión).
 - Se abren las herramientas como en PC: pestaña **Network** → recarga → filtro **Fetch/XHR** → clic derecho en la petición → **Copiar → Copiar como cURL** → pégalo en rae-web.
 - El truco del copy-paste dentro del móvil: mantén pulsado el cuadro de texto de rae-web → **Pegar**.
 
-> **Resumen rápido para Android:** Kiwi/Lemur + rae-web = todo desde el móvil, sin PC. Con Chrome de Android: servidor de captura o cable hacia un PC.
+> **Resumen rápido para Android:** eruda + rae-web = todo desde el móvil, sin PC y sin instalar apps (captura con tu sesión y tu IP). Con Kiwi/Lemur: DevTools de verdad en pantalla. Con captura en vivo: pon la URL y el servidor hace el resto.
 
 ### ¿cURL o HAR? ¿Cuál uso?
 
@@ -150,13 +180,13 @@ El resumen en 6 líneas (la guía completa con cada clic está en [docs/DEPLOY.m
 
 > El plan gratuito de Render duerme el servicio tras 15 minutos sin uso y lo despierta con la primera petición (tarda unos segundos). Para uso personal va sobrado.
 
-> **¿El sitio bloquea la IP de Render?** Existe la **Opción E: PocketHost** — tu propio móvil Android como servidor, con la IP de tu operador (residencial), sin Docker ni root. El repo ya trae `pockethost.yaml` y el servidor `main.py` (100% Python estándar) listos para importar. Guía completa paso a paso en [docs/DEPLOY.md](docs/DEPLOY.md), opción E.
+> **¿El sitio bloquea la IP de Render?** La captura con eruda (arriba) sale por **tu propia IP** — la residencial/móvil de tu conexión, con tu sesión real — que es justo lo que esos sitios quieren ver. Para capturas automáticas recurrentes están las otras opciones de [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ---
 
 ## Para programadores: pruebas y API
 
-Todo lo que se afirma arriba está verificado automáticamente (79 checks en verde al cierre, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
+Todo lo que se afirma arriba está verificado automáticamente (72 checks en verde al cierre, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
 
 ```bash
 node --test tests/core.test.mjs              # 30 pruebas del core (parsers, generadores, ZIP)
@@ -187,6 +217,7 @@ Detalles técnicos de cómo encajan las piezas: [docs/ARCHITECTURE.md](docs/ARCH
 - **rae-web** (este repositorio): licencia MIT. Hecho por Lenoxlkz con Z.ai como arquitecto.
 - [**reverse-api-engineer**](https://github.com/kalil0321/reverse-api-engineer) de kalil0321 (MIT): la idea original — el agente que convierte webs en APIs — y las convenciones de los clientes generados (credenciales incrustadas, una función por endpoint). rae-web reimplementa esas ideas en un core propio, determinista y sin IA.
 - [**Obscura**](https://github.com/h4ckf0r0day/obscura) de h4ckf0r0day (Apache-2.0): el navegador headless en Rust que usa nuestro servidor de captura.
+- [**eruda-plus**](https://github.com/masgzy/eruda-plus) de masgzy (MIT), basado en [**eruda**](https://github.com/liriliri/eruda) de liriliri (MIT): la consola de desarrollador móvil que hace posible capturar tráfico desde el propio Chrome del teléfono, sin PC ni instalaciones.
 
 Los avisos de atribución completos están en [NOTICE](NOTICE).
 
@@ -196,6 +227,6 @@ Los avisos de atribución completos están en [NOTICE](NOTICE).
 
 **rae-web** is an open-source web app that turns any website's traffic into a **production-ready API client** in Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell or OpenAPI 3.0 — no AI agents, no installation, no advanced skills. Every website already has a hidden API behind it; rae-web captures the traffic you can see in DevTools (cURL or HAR) and turns it into a clean client that keeps working even when the site is redesigned, unlike a scraper.
 
-Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish). There is also a **PocketHost option**: the repo ships a `pockethost.yaml` manifest and a standard-library-only `main.py` server, so an unrooted Android phone can host the capture server on its own mobile/residential IP (fast HTTP engine; no in-page JavaScript, no interactive mode there).
+Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. On Android, the recommended capture path is the **eruda-plus bookmarklet**: a favorite that opens mobile DevTools on any site (no PC, no installation), so you can export a HAR or copy as cURL straight from your phone with your own session and IP. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish).
 
-Verified end-to-end: 79 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.
+Verified end-to-end: 72 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.

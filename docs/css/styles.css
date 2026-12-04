@@ -561,15 +561,6 @@ kbd {
   .modal { border-radius: 16px; }
 }
 
-/* Ayuda contextual bajo el campo de servidor (token PocketHost) */
-.hint {
-  margin: 6px 0 10px;
-  font-size: .78rem;
-  line-height: 1.45;
-  color: var(--text-dim, #9aa0a6);
-  word-break: break-word;
-}
-
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }

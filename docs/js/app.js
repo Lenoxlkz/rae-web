@@ -22,7 +22,6 @@ const state = {
   currentLangId: null,
   activeFileIdx: 0,
   serverUrl: localStorage.getItem('rae-server') || '',
-  serverToken: null,   // token PocketHost (# en la URL del servidor)
   sessionId: null,
   pollTimer: null,    // auto-refresh de la captura mientras esté activa
   seenCallIds: new Set(),  // llamadas ya mostradas en el log (evita duplicados)
@@ -46,8 +45,6 @@ const I18N = {
     btn_paste_har: 'Pegar texto HAR', btn_capture: 'Iniciar captura', btn_refresh: 'Actualizar',
     cap_label: 'URL del servidor de captura (opcional, despliegue propio)',
     cap_url_label: 'Web a capturar', cap_idle: 'Sin captura activa',
-    cap_token_hint: 'Servidor PocketHost: pega la URL con su token así: https://192.168.1.50:9443#EL-TOKEN (lo ves en Sharing → Local network). El token no se envía a ningún otro sitio.',
-    bv_token_ws: 'Aviso: el gateway de PocketHost 0.1.0 aún no acepta el token en WebSockets; el modo interactivo puede no conectar vía LAN. Usa el modo Rápido, o abre la UI en http://127.0.0.1:8100 en el propio móvil (ahí todo funciona).',
     cap_engine: 'Modo de captura',
     cap_engine_auto: 'Rápido (automático)',
     cap_engine_inter: 'Interactivo (pasa desafíos)',
@@ -123,8 +120,6 @@ const I18N = {
     btn_paste_har: 'Paste HAR text', btn_capture: 'Start capture', btn_refresh: 'Refresh',
     cap_label: 'Capture server URL (optional, self-hosted)',
     cap_url_label: 'Website to capture', cap_idle: 'No active capture',
-    cap_token_hint: 'PocketHost server: paste the URL with its token like https://192.168.1.50:9443#THE-TOKEN (shown in Sharing → Local network). The token is not sent anywhere else.',
-    bv_token_ws: 'Note: the PocketHost 0.1.0 gateway does not accept tokens on WebSockets yet; interactive mode may not connect over LAN. Use Fast mode, or open the UI at http://127.0.0.1:8100 on the phone itself (everything works there).',
     cap_engine: 'Capture mode',
     cap_engine_auto: 'Fast (automatic)',
     cap_engine_inter: 'Interactive (pass challenges)',
@@ -488,30 +483,12 @@ function renderSaved() {
 /* Captura con servidor opcional                                       */
 /* ------------------------------------------------------------------ */
 
-/* PocketHost (gateway LAN/relay) exige un token por petición. Para no
-   pedir otro campo al usuario, se acepta pegar la URL con el token al
-   final separado por #: https://192.168.1.50:9443#EL-TOKEN
-   El fragmento (#...) nunca sale del navegador hacia el servidor en un
-   GET normal, así que viaja solo en la cabecera X-PocketHost-Token. */
-function splitServerUrl(raw) {
-  const s = (raw || '').trim();
-  const i = s.indexOf('#');
-  if (i === -1) return { url: s.replace(/\/+$/, ''), token: null };
-  return { url: s.slice(0, i).trim().replace(/\/+$/, ''), token: s.slice(i + 1).trim() || null };
-}
-
-function serverHeaders(token) {
-  return token ? { 'X-PocketHost-Token': token } : {};
-}
-
 async function startCapture() {
-  const { url: server, token } = splitServerUrl($('#server-url').value);
+  const server = ($('#server-url').value || '').trim().replace(/\/+$/, '');
   const target = ($('#capture-url').value || '').trim();
   if (!server) { toast(t('toast_no_server'), 'err'); return; }
-  localStorage.setItem('rae-server', server + (token ? '#' + token : ''));
-  // guardar CON token: pollCapture re-parsea este valor en cada tick
-  state.serverUrl = server + (token ? '#' + token : '');
-  state.serverToken = token;
+  localStorage.setItem('rae-server', server);
+  state.serverUrl = server;
   if (!target) { toast(t('toast_cap_err'), 'err'); return; }
   stopAutoRefresh();
   closeBrowserView();
@@ -522,14 +499,14 @@ async function startCapture() {
   //    servicio se duerme y tarda ~30-60 s en despertar. En vez de fallar
   //    con un error seco, mostramos el mismo proceso que Render y
   //    reintentamos cada 3 s hasta que /api/health responda {"ok":true}.
-  const awake = await waitServerAwake(server, token);
+  const awake = await waitServerAwake(server);
   if (!awake) return;
 
   // 2) arrancar la captura en el modo elegido
   try {
     const resp = await fetch(`${server}/api/capture/start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...serverHeaders(token) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: target, engine: interactive ? 'interactive' : 'auto', wait_ms: 6000 }),
     });
     if (resp.status === 409) {
@@ -569,7 +546,7 @@ async function startCapture() {
    Render («Incoming HTTP request detected ... / Service waking up ...»)
    y reintenta cada 3 s; al responder {"ok":true} anuncia «estoy vivo»
    y devuelve el control para enviar la captura al modo elegido. */
-async function waitServerAwake(server, token = null) {
+async function waitServerAwake(server) {
   setCapStatus('waking');
   logLine('sys', t('waking_req'));
   logLine('sys', t('waking_srv'));
@@ -577,7 +554,7 @@ async function waitServerAwake(server, token = null) {
   const t0 = Date.now();
   while (Date.now() - t0 < 180000) {          // máx 3 minutos
     try {
-      const resp = await fetch(`${server}/api/health`, { signal: AbortSignal.timeout(8000), headers: serverHeaders(token) });
+      const resp = await fetch(`${server}/api/health`, { signal: AbortSignal.timeout(8000) });
       if (resp.ok) {
         let ok = false;
         try { ok = (await resp.json()).ok === true; } catch { ok = false; }
@@ -617,9 +594,9 @@ function stopAutoRefresh() {
 
 async function pollCapture(auto = false) {
   if (!state.sessionId) { toast(t('toast_no_server'), 'err'); return false; }
-  const { url: server, token } = splitServerUrl(state.serverUrl || $('#server-url').value);
+  const server = state.serverUrl || $('#server-url').value.trim().replace(/\/+$/, '');
   try {
-    const resp = await fetch(`${server}/api/capture/${state.sessionId}`, { headers: serverHeaders(token) });
+    const resp = await fetch(`${server}/api/capture/${state.sessionId}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     // log incremental: solo las llamadas que no habíamos visto
@@ -695,12 +672,6 @@ function openBrowserView(server, target) {
   state.sessionOver = false;
   logLine('sys', t('bv_connecting'));
   showHint(t('bv_connecting'));
-  // PocketHost LAN 0.1.0: el gateway solo acepta el token por cabecera y el
-  // navegador no puede mandar cabeceras en un WebSocket. Avisar de que el
-  // modo interactivo puede no conectar tras el gateway (se reintenta solo).
-  if (state.serverToken) {
-    logLine('sys', t('bv_token_ws'));
-  }
   connectBrowserWs();
   bindBrowserInput(server);
 
@@ -737,10 +708,7 @@ function connectBrowserWs() {
   const canvas = $('#bv-canvas');
   const ctx = canvas.getContext('2d');
   const proto = server.startsWith('https') ? 'wss' : 'ws';
-  // PocketHost: el gateway acepta el token también como query (?token=...)
-  // porque los WebSocket del navegador no permiten cabeceras a medida.
-  const qs = state.serverToken ? `?token=${encodeURIComponent(state.serverToken)}` : '';
-  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}${qs}`);
+  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}`);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
   state.wsAlive = false;
@@ -845,7 +813,7 @@ function bindBrowserInput(server) {
   // re-navegar, pero el watchdog ya reconecta el stream por su cuenta)
   $('#btn-bv-refresh').onclick = () => sendInput({ type: 'goto', url: $('#capture-url').value.trim() });
   $('#btn-bv-stop').onclick = async () => {
-    try { await fetch(`${state.bv.server}/api/capture/${state.sessionId}/stop`, { method: 'POST', headers: serverHeaders(state.serverToken) }); } catch { /* ignore */ }
+    try { await fetch(`${state.bv.server}/api/capture/${state.sessionId}/stop`, { method: 'POST' }); } catch { /* ignore */ }
     pollCapture();
   };
 }
@@ -965,22 +933,7 @@ function bindEvents() {
   // captura
   $('#btn-start-capture').addEventListener('click', startCapture);
   $('#btn-poll-capture').addEventListener('click', () => pollCapture());
-  { // restaurar URL (puede traer #token de PocketHost) y mostrar hint si aplica
-    const { url, token } = splitServerUrl(state.serverUrl);
-    $('#server-url').value = url + (token ? '#' + token : '');
-    state.serverToken = token;
-    const hint = $('#ph-token-hint');
-    if (hint) hint.hidden = !token;
-    $('#server-url').addEventListener('input', () => {
-      const v = splitServerUrl($('#server-url').value);
-      const h = $('#ph-token-hint');
-      if (h) h.hidden = !v.token;
-      // recordar también sin pulsar "Iniciar captura" (p. ej. antes de un
-      // reload en el móvil); vacío = no recordar nada
-      if (v.url) localStorage.setItem('rae-server', v.url + (v.token ? '#' + v.token : ''));
-      else localStorage.removeItem('rae-server');
-    });
-  }
+  $('#server-url').value = state.serverUrl;
   // selector de motor: rápido vs interactivo
   $('#chip-engine-auto').addEventListener('click', () => {
     state.engineMode = 'auto';
