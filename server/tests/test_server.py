@@ -218,3 +218,26 @@ def test_reaper_marks_stuck_sessions():
     assert data["status"] == "error"
     assert "timeout" in (data["error"] or "")
     del S[sid]
+
+
+def test_mode_exclusion_409():
+    """Exclusión mutua de modos: solo una sesión de navegación a la vez.
+
+    Si hay una sesión activa, /start responde 409 con el id de la sesión en
+    curso para que el frontend la adopte (reconexión) en vez de crear otra.
+    """
+    from app.main import SESSIONS, Session
+    # inyectar sesión interactiva "live" (como si otro cliente la tuviera)
+    SESSIONS["testsid"] = Session(session_id="testsid", url="https://example.com",
+                                  engine="interactive", status="live")
+    try:
+        r = client.post("/api/capture/start",
+                        json={"url": "https://example.com", "engine": "auto"})
+        assert r.status_code == 409
+        d = r.json()["detail"]
+        assert d["session_id"] == "testsid"
+        # el flag interactive se deriva del engine aunque el campo falte
+        assert d["interactive"] is True
+        assert d["engine"] == "interactive"
+    finally:
+        SESSIONS.pop("testsid", None)

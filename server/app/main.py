@@ -56,12 +56,21 @@ INTERACTIVE_VIEWPORT = {"width": 520, "height": 780}
 # "chrome") aporta UA y userAgentData genuinos, clave para Turnstile.
 # --no-sandbox: los contenedores (Render) corren como root y Chrome se niega
 # a arrancar sin esta flag; en local como usuario normal es inocua.
+# Gestión agresiva de recursos (regla del usuario: sin caché ni procesos de
+# más): --disk-cache-size=1 y --media-cache-size=1 dejan la caché de disco
+# casi deshabilitada (el perfil persistente SOLO guarda cookies/sesión,
+# que es lo que interesa conservar), y el resto limita memoria/GPU.
 CHROME_ARGS = [
     "--no-sandbox",
     "--disable-blink-features=AutomationControlled",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--mute-audio",
+    "--disk-cache-size=1",
+    "--media-cache-size=1",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-extensions",
     "--js-flags=--max-old-space-size=256",
 ]
 
@@ -166,6 +175,8 @@ class Session:
     page: Any = None                  # playwright Page (solo interactivo)
     frames: "queue.Queue[bytes]" = field(default_factory=queue.Queue)  # screencast
     input_q: "queue.Queue[dict]" = field(default_factory=queue.Queue)  # input del usuario
+    page_url: str = ""                # URL actual de la página (interactivo)
+    frames_sent: int = 0              # frames servidos por el WebSocket
 
     def public(self, include_calls: bool = True) -> dict[str, Any]:
         out = {
@@ -177,6 +188,8 @@ class Session:
             "calls_count": len(self.calls),
             "created_at": self.created_at,
             "error": self.error,
+            "page_url": self.page_url,
+            "frames_sent": self.frames_sent,
         }
         if include_calls:
             out["calls"] = self.calls
@@ -604,6 +617,12 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
                     except Exception:
                         pass
                     next_frame = now + FRAME_EVERY
+                # URL actual de la página (barra del navegador embebido)
+                if int(now * 2) % 2 == 0:   # ~cada segundo, no cada vuelta
+                    try:
+                        session.page_url = page.url
+                    except Exception:
+                        pass
                 time.sleep(0.15)
 
             try:
@@ -626,6 +645,9 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
                 ctx.close()
         except Exception:
             pass
+        # gestión agresiva: barrer cualquier proceso Chrome sobrante (a veces
+        # quedan hijos zombie pese al ctx.close) para devolver los 512 MB.
+        _kill_stray_browsers(exclude_engine="none")
         HEAVY_LOCK.release()
 
     _detect_block(session)
@@ -806,21 +828,82 @@ def health():
 @app.post("/api/capture/start", response_model=None)
 def start_capture(req: StartRequest):
     check_target_url(req.url)
+    engine = req.engine
+    if engine not in ("auto", "obscura", "playwright", "interactive", "mock"):
+        raise HTTPException(400, "Motor inválido: usa auto|obscura|playwright|interactive|mock")
+
+    # EXCLUSIÓN MUTUA DE MODOS: solo una sesión de navegación a la vez.
+    # Motivo (512 MB del plan free): Obscura (~65-150 MB), Chromium (~250 MB)
+    # y Chrome real (~350 MB) no caben juntos; además el usuario no debe
+    # poder alternar Rápido/Interactivo a la vez "a ver cuál funciona".
+    # Se devuelve el id de la sesión activa para que el frontend se conecte
+    # a ella (reconexión tras recargar la página) en vez de dar un error seco.
     with LOCK:
-        if len([s for s in SESSIONS.values() if s.status in ("starting", "live")]) >= MAX_SESSIONS:
-            raise HTTPException(429, "Demasiadas sesiones activas; espera e reintenta.")
+        active = [s for s in SESSIONS.values() if s.status in ("starting", "live")]
+        if active:
+            cur = active[0]
+            raise HTTPException(
+                409,
+                detail={
+                    "message": "Ya hay una captura en curso en este servidor",
+                    "session_id": cur.session_id,
+                    "engine": cur.engine,
+                    "interactive": cur.interactive or cur.engine == "interactive",
+                },
+            )
+        if len(SESSIONS) >= MAX_SESSIONS:
+            # recortar terminadas antiguas para no crecer sin límite
+            done = sorted((s for s in SESSIONS.values() if s.status in ("done", "error")),
+                          key=lambda s: s.finished_at or s.created_at)
+            for s in done[:len(SESSIONS) - MAX_SESSIONS + 1]:
+                SESSIONS.pop(s.session_id, None)
         sid = secrets.token_hex(8)
-        engine = req.engine
-        if engine not in ("auto", "obscura", "playwright", "interactive", "mock"):
-            raise HTTPException(400, "Motor inválido: usa auto|obscura|playwright|interactive|mock")
         session = Session(session_id=sid, url=req.url, engine=engine, status="starting")
         if engine == "interactive":
             session.interactive = True
         SESSIONS[sid] = session
 
+    # limpieza agresiva ANTES de arrancar el motor elegido: nada de procesos
+    # de navegador sobrantes interfiriendo (ver _kill_stray_browsers)
+    _kill_stray_browsers(exclude_engine=engine)
+
     th = threading.Thread(target=_safe_run, args=(session, req.wait_ms, req.max_calls), daemon=True)
     th.start()
     return {"session_id": sid, "status": "starting", "engine": engine, "poll": f"/api/capture/{sid}"}
+
+
+def _kill_stray_browsers(exclude_engine: str) -> None:
+    """Mata procesos de navegador SOLO nuestros, nunca ajenos.
+
+    Regla del usuario: Obscura y Chromium son los métodos RÁPIDOS; Chrome
+    real es SOLO del método interactivo. Ninguno puede pisar al otro.
+
+    Identificación segura: nuestro Chrome interactivo SIEMPRE lleva
+    --user-data-dir=<PROFILE_ROOT>/... en su línea de comando. Matar por
+    patrón genérico "chrome" sería peligroso (p. ej. en desarrollo, el
+    navegador del propio test E2E comparte host con el servidor).
+    Obscura se gestiona por su Popen (OBSCURA.stop), sin ps.
+
+    - 'interactive': antes de abrir Chrome -> matar Chrome nuestro previo.
+    - otra cosa:     matar Chrome nuestro sobrante (el interactivo acabó).
+    - 'none' (fin):  matar Chrome nuestro + Obscura.
+    """
+    if exclude_engine in ("none", "interactive"):
+        OBSCURA.stop()
+    try:
+        out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:
+        return
+    marker = os.path.abspath(PROFILE_ROOT)
+    for line in out.splitlines():
+        if marker not in line or "ps -eo" in line:
+            continue
+        pid = line.strip().split()[0]
+        try:
+            os.kill(int(pid), 15)   # SIGTERM: cierre limpio (guarda perfil)
+        except Exception:
+            pass
 
 
 def _safe_run(session: Session, wait_ms: int, max_calls: int):
@@ -890,7 +973,11 @@ def stop_capture(sid: str):
 async def ws_capture(ws: WebSocket, sid: str):
     """Canal del navegador embebido.
 
-    Servidor -> cliente: frames JPEG (bytes) del screencast de la página.
+    Servidor -> cliente:
+      - frames JPEG (binario) del navegador
+      - JSON de estado (texto) cada ~2 s: {status, page_url, calls_count,
+        frames_sent, engine} — el frontend muestra la URL real, detecta
+        el challenge y sabe que la sesión sigue viva sin tocar "Actualizar".
     Cliente -> servidor: JSON {type: "click"|"type"|"scroll"|"key"|"goto"}.
 
     El input se encola en session.input_q y el hilo capturador lo aplica a
@@ -915,22 +1002,52 @@ async def ws_capture(ws: WebSocket, sid: str):
     import json as _json
 
     async def sender():
-        """Manda frames del navegador; termina cuando la sesión muere."""
+        """Manda frames + estado; termina cuando la sesión muere."""
         import queue as _q
+        last_state = 0.0
         while True:
             try:
                 frame = await asyncio.to_thread(session.frames.get, True, 0.5)
             except _q.Empty:
-                if session.status in ("done", "error"):
+                frame = None
+            if frame is not None:
+                session.frames_sent += 1
+                try:
+                    await ws.send_bytes(frame)
+                except Exception:
                     return
-                continue
-            if frame is None:
-                if session.status in ("done", "error"):
+            now = time.time()
+            # push de estado cada 2 s (URL actual, nº llamadas, vida)
+            if now - last_state >= 2.0:
+                last_state = now
+                try:
+                    await ws.send_text(_json.dumps({
+                        "type": "state",
+                        "status": session.status,
+                        "page_url": session.page_url,
+                        "calls_count": len(session.calls),
+                        "frames_sent": session.frames_sent,
+                        "engine": session.engine,
+                    }))
+                except Exception:
                     return
-                continue
-            try:
-                await ws.send_bytes(frame)
-            except Exception:
+            if session.status in ("done", "error"):
+                # último estado + cierre limpio para que el frontend sepa
+                # que la sesión terminó (no depende solo del poll HTTP)
+                try:
+                    await ws.send_text(_json.dumps({
+                        "type": "state", "status": session.status,
+                        "page_url": session.page_url,
+                        "calls_count": len(session.calls),
+                        "frames_sent": session.frames_sent,
+                        "engine": session.engine,
+                    }))
+                except Exception:
+                    pass
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
                 return
 
     send_task = asyncio.create_task(sender())

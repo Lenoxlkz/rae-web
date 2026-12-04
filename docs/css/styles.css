@@ -304,6 +304,12 @@ label.field {
   font-family: var(--font);
 }
 .chip.active { border-color: var(--accent); color: var(--accent); }
+/* Chips de modo bloqueados durante una sesión activa (flujo rápido/interactivo) */
+.chip:disabled, .chip[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: saturate(0.4);
+}
 
 /* ---------- Código generado ---------- */
 .code-block {
@@ -408,6 +414,7 @@ label.field {
   flex-shrink: 0;
 }
 .dot.live { background: var(--ok); box-shadow: 0 0 10px var(--ok); animation: pulse 1.2s infinite; }
+.dot.waking { background: var(--warn); box-shadow: 0 0 10px var(--warn); animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: 0.5; } }
 
 .log-box {

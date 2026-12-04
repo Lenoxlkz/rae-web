@@ -95,6 +95,19 @@ const I18N = {
     confirm_delete_all: '¿Borrar TODOS los proyectos guardados? Esta acción no se puede deshacer.',
     confirm_delete_proj: '¿Borrar este proyecto?',
     status_live: 'Capturando…', status_done: 'Terminada', status_error: 'Error',
+    waking_title: 'Despertando el servidor…',
+    waking_req: 'Incoming HTTP request detected ...',
+    waking_srv: 'Service waking up ...',
+    waking_hint: 'El servidor estaba dormido (plan gratuito). Espera: se está arrancando solo.',
+    waking_alive: '({"ok": true}) — El servidor está vivo. Enviando la captura…',
+    session_busy: 'Ya hay una captura en curso en el servidor. Conectando a ella…',
+    session_adopted: 'Sesión en curso adoptada: puedes seguir viéndola aquí.',
+    bv_connecting: 'Abriendo el navegador en el servidor…',
+    bv_noframes: 'Sin frames todavía (el navegador puede estar arrancando o esperando al servidor). Reintentando…',
+    bv_reconnected: 'Vista reconectada.',
+    bv_challenge: 'Desafío de Cloudflare detectado: tócalo en la vista para pasarlo.',
+    bv_loaded: 'Página cargada: capturando tráfico. Pulsa «Terminar y capturar» cuando quieras.',
+    engine_locked: 'Hay una sesión activa: termina o espera a que acabe para cambiar de modo.',
     filter_api: '/api/|/v[0-9]|/graphql|json',
   },
   en: {
@@ -157,6 +170,19 @@ const I18N = {
     confirm_delete_all: 'Delete ALL saved projects? This cannot be undone.',
     confirm_delete_proj: 'Delete this project?',
     status_live: 'Capturing…', status_done: 'Finished', status_error: 'Error',
+    waking_title: 'Waking up the server…',
+    waking_req: 'Incoming HTTP request detected ...',
+    waking_srv: 'Service waking up ...',
+    waking_hint: 'The server was asleep (free plan). Hold on: it is starting by itself.',
+    waking_alive: '({"ok": true}) — The server is alive. Sending your capture…',
+    session_busy: 'A capture is already running on this server. Connecting to it…',
+    session_adopted: 'Ongoing session adopted: you can keep watching it here.',
+    bv_connecting: 'Opening the browser on the server…',
+    bv_noframes: 'No frames yet (the browser may still be starting or waiting for the server). Retrying…',
+    bv_reconnected: 'View reconnected.',
+    bv_challenge: 'Cloudflare challenge detected: tap it in the view to pass it.',
+    bv_loaded: 'Page loaded: capturing traffic. Press "Finish & capture" whenever you want.',
+    engine_locked: 'There is an active session: finish it (or wait) before switching modes.',
     filter_api: '/api/|/v[0-9]|/graphql|json',
   },
 };
@@ -468,12 +494,40 @@ async function startCapture() {
   closeBrowserView();
   state.seenCallIds = new Set();
   const interactive = state.engineMode === 'interactive';
+
+  // 1) ¿el servidor está despierto? En el plan gratuito de Render el
+  //    servicio se duerme y tarda ~30-60 s en despertar. En vez de fallar
+  //    con un error seco, mostramos el mismo proceso que Render y
+  //    reintentamos cada 3 s hasta que /api/health responda {"ok":true}.
+  const awake = await waitServerAwake(server);
+  if (!awake) return;
+
+  // 2) arrancar la captura en el modo elegido
   try {
     const resp = await fetch(`${server}/api/capture/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: target, engine: interactive ? 'interactive' : 'auto', wait_ms: 6000 }),
     });
+    if (resp.status === 409) {
+      // ya hay una sesión en curso en el servidor (otra pestaña, otro
+      // dispositivo, o la tuya tras recargar): adoptarla en vez de fallar
+      const info = await resp.json();
+      const detail = info.detail || {};
+      logLine('sys', t('session_busy'));
+      if (detail.session_id) {
+        state.sessionId = detail.session_id;
+        if (detail.interactive || detail.engine === 'interactive') {
+          openBrowserView(server, detail.page_url || target);
+        }
+        setCapStatus('live');
+        startAutoRefresh();
+        toast(t('session_adopted'), 'ok');
+      } else {
+        toast(t('engine_locked'), 'err');
+      }
+      return;
+    }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.sessionId = data.session_id;
@@ -488,12 +542,47 @@ async function startCapture() {
   }
 }
 
+/* Espera a que el servidor despierte. Muestra el mismo mensaje que
+   Render («Incoming HTTP request detected ... / Service waking up ...»)
+   y reintenta cada 3 s; al responder {"ok":true} anuncia «estoy vivo»
+   y devuelve el control para enviar la captura al modo elegido. */
+async function waitServerAwake(server) {
+  setCapStatus('waking');
+  logLine('sys', t('waking_req'));
+  logLine('sys', t('waking_srv'));
+  let attempt = 0;
+  const t0 = Date.now();
+  while (Date.now() - t0 < 180000) {          // máx 3 minutos
+    try {
+      const resp = await fetch(`${server}/api/health`, { signal: AbortSignal.timeout(8000) });
+      if (resp.ok) {
+        let ok = false;
+        try { ok = (await resp.json()).ok === true; } catch { ok = false; }
+        if (ok) {
+          logLine('ok', t('waking_alive').replace(/\\n/g, ' '));
+          return true;
+        }
+      }
+    } catch { /* dormido: seguir reintentando */ }
+    attempt++;
+    if (attempt % 2 === 0) logLine('sys', `${t('waking_srv')} (${Math.round((Date.now() - t0) / 1000)}s)`);
+    await new Promise(r => setTimeout(r, 3000));   // reintento cada 3 s
+  }
+  toast(t('toast_cap_err'), 'err');
+  setCapStatus('error');
+  return false;
+}
+
 /* Auto-refresh: mientras la sesión esté activa, poll cada 3 s y log de
-   llamadas NUEVAS (por id). El botón "Actualizar" sigue ahí para forzar. */
+   llamadas NUEVAS (por id). En el modo interactivo además imprime una
+   línea de resumen (llamadas + frames) cada 4 polls (~12 s) para que el
+   usuario vea progreso sin tocar "Actualizar". El botón sigue ahí para forzar. */
 function startAutoRefresh() {
   stopAutoRefresh();
+  state.pollCount = 0;
   state.pollTimer = setInterval(async () => {
     if (!state.sessionId) { stopAutoRefresh(); return; }
+    state.pollCount = (state.pollCount || 0) + 1;
     const keep = await pollCapture(true);
     if (!keep) stopAutoRefresh();
   }, 3000);
@@ -519,11 +608,15 @@ async function pollCapture(auto = false) {
         }
       }
     }
-    logLine('sys', `${data.status} · ${data.calls?.length || 0} llamadas`, !auto);
+    // resumen periódico en auto (~cada 12 s): señal de vida sin tocar nada
+    const summary = `${data.status} · ${data.calls?.length || 0} llamadas`
+      + (data.interactive && typeof data.frames_sent === 'number' ? ` · ${data.frames_sent} frames` : '');
+    logLine('sys', summary, !auto || (state.pollCount || 0) % 4 === 0);
     if (data.status === 'done' || data.status === 'error') {
       setCapStatus(data.status);
       stopAutoRefresh();
       closeBrowserView(data.status);
+      setEngineLocked(false);   // sesión acabada: liberar el selector de modo
       if (data.status === 'error' && data.error) {
         if (data.error.startsWith('blocked:')) {
           toast(t('toast_cap_blocked'), 'err');
@@ -560,27 +653,106 @@ async function pollCapture(auto = false) {
 /* El servidor abre Chrome con la web objetivo y nos envía frames JPEG.
    Los pintamos en un canvas y devolvemos clics/scroll/teclado por el
    mismo WebSocket: así el usuario puede pasar desafíos de Cloudflare
-   con su propio dedo mientras el servidor graba el tráfico. */
+   con su propio dedo mientras el servidor graba el tráfico.
+
+   Fiabilidad (incidente "pantalla en blanco", 2026-12-04): antes, si el
+   WebSocket se caía o tardaba en llegar el primer frame, la vista se
+   quedaba blanca para siempre hasta pulsar "Refrescar vista". Ahora:
+   - watchDogFrame: si en 12 s no llega NINGÚN frame, reconecta solo.
+   - el servidor empuja estado JSON cada 2 s (URL real, nº de frames):
+     el usuario ve progreso sin tocar "Actualizar".
+   - interpretación: "desafío detectado", "página cargada", etc. */
 function openBrowserView(server, target) {
   const view = $('#browser-view');
   const canvas = $('#bv-canvas');
   const hint = $('#bv-hint');
   view.hidden = false;
   $('#bv-url').textContent = target;
+  state.bv = { server, target, lastFrameAt: Date.now(), sawChallenge: false, sawLoaded: false };
+  state.sessionOver = false;
+  logLine('sys', t('bv_connecting'));
+  showHint(t('bv_connecting'));
+  connectBrowserWs();
+  bindBrowserInput(server);
+
+  // watchdog: sin frames durante 12 s -> reconectar (el usuario no debería
+  // tener que pulsar "Refrescar vista" jamás)
+  clearInterval(state.bvWatchdog);
+  state.bvWatchdog = setInterval(() => {
+    if (state.sessionOver || !state.bv) return;
+    if (!state.ws) {
+      logLine('err', t('bv_noframes'));
+      connectBrowserWs();
+      return;
+    }
+    if (state.wsAlive && Date.now() - state.bv.lastFrameAt > 12000) {
+      logLine('sys', t('bv_noframes'));
+      try { state.ws.close(); } catch { /* ignore */ }
+      state.ws = null;   // el watchdog lo reopen en la próxima pasada
+    }
+  }, 6000);
+}
+
+function showHint(msg) {
+  const hint = $('#bv-hint');
+  if (!hint) return;
+  hint.textContent = msg;
   hint.classList.remove('hide');
+  clearTimeout(state.bvHintTimer);
+  state.bvHintTimer = setTimeout(() => hint.classList.add('hide'), 6000);
+}
+
+function connectBrowserWs() {
+  if (!state.sessionId || !state.bv) return;
+  const { server, target } = state.bv;
+  const canvas = $('#bv-canvas');
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
   const proto = server.startsWith('https') ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}`);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
   state.wsAlive = false;
+  const isReconnect = state.bv.reconnected || false;
+  state.bv.reconnected = true;
 
-  ws.onopen = () => { state.wsAlive = true; };
-  ws.onclose = () => { state.wsAlive = false; };
+  ws.onopen = () => {
+    state.wsAlive = true;
+    if (isReconnect) logLine('sys', t('bv_reconnected'));
+  };
+  ws.onclose = () => {
+    state.wsAlive = false;
+    // si la sesión sigue viva, el watchdog reconectará en breve
+  };
   ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') return;
+    if (typeof ev.data === 'string') {
+      // estado push del servidor (cada ~2 s): URL real y vida de la sesión
+      try {
+        const st = JSON.parse(ev.data);
+        if (st.type === 'state') {
+          if (st.status === 'done' || st.status === 'error') {
+            state.sessionOver = true;   // el poll hará el cierre completo
+            return;
+          }
+          if (st.page_url && st.page_url !== 'about:blank') {
+            $('#bv-url').textContent = st.page_url;
+            if (!state.bv.sawLoaded && !isChallengeUrl(st.page_url)) {
+              state.bv.sawLoaded = true;
+              logLine('sys', t('bv_loaded'));
+            }
+          }
+          // desafío de Cloudflare: URL o señales típicas
+          if (!state.bv.sawChallenge &&
+              (isChallengeUrl(st.page_url || '') || (st.page_url || '').includes('challenge'))) {
+            state.bv.sawChallenge = true;
+            showHint(t('bv_challenge'));
+            logLine('sys', t('bv_challenge'));
+          }
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+    // frame JPEG
+    state.bv.lastFrameAt = Date.now();
     const blob = new Blob([ev.data], { type: 'image/jpeg' });
     const img = new Image();
     img.onload = () => {
@@ -589,15 +761,26 @@ function openBrowserView(server, target) {
         canvas.height = img.height;
       }
       ctx.drawImage(img, 0, 0);
-      hint.classList.add('hide');
       URL.revokeObjectURL(img.src);
     };
     img.src = URL.createObjectURL(blob);
   };
+}
 
-  // input: clic -> coordenadas de página escaladas al canvas
+function isChallengeUrl(url) {
+  return /(^https?:\/\/[^/]*challenges\.cloudflare\.com)|(\/cdn-cgi\/challenge-platform)/.test(url || '');
+}
+
+/* Clics/scroll/teclado: se enlazan UNA vez (bindBrowserInput) y solo
+   envían si el WebSocket está abierto. */
+function bindBrowserInput(server) {
+  if (state.bvBound) return;
+  state.bvBound = true;
+  const canvas = $('#bv-canvas');
   const sendInput = (obj) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(obj));
+    }
   };
   const toPage = (evx, evy) => {
     const r = canvas.getBoundingClientRect();
@@ -610,7 +793,6 @@ function openBrowserView(server, target) {
     const { x, y } = toPage(e.clientX, e.clientY);
     sendInput({ type: 'click', x, y });
   };
-  // scroll con rueda o dedo (touchmove vertical -> wheel)
   canvas.onwheel = (e) => {
     e.preventDefault();
     sendInput({ type: 'scroll', deltaY: Math.sign(e.deltaY) * 240 });
@@ -627,22 +809,28 @@ function openBrowserView(server, target) {
     }
   };
   canvas.ontouchend = () => { touchStartY = null; };
-  // teclado: una barra de URL sencilla para navegar dentro de la vista
+  // "Refrescar vista" ahora es un goto explícito (sigue siendo útil para
+  // re-navegar, pero el watchdog ya reconecta el stream por su cuenta)
   $('#btn-bv-refresh').onclick = () => sendInput({ type: 'goto', url: $('#capture-url').value.trim() });
   $('#btn-bv-stop').onclick = async () => {
-    try { await fetch(`${server}/api/capture/${state.sessionId}/stop`, { method: 'POST' }); } catch { /* ignore */ }
+    try { await fetch(`${state.bv.server}/api/capture/${state.sessionId}/stop`, { method: 'POST' }); } catch { /* ignore */ }
     pollCapture();
   };
 }
 
 function closeBrowserView(status = '') {
+  state.sessionOver = true;
   if (state.ws) {
     try { state.ws.close(); } catch { /* ignore */ }
     state.ws = null;
   }
+  clearInterval(state.bvWatchdog);
+  clearTimeout(state.bvHintTimer);
+  state.bv = null;
+  state.bvBound = false;   // la próxima vista deberá re-enlazar el input
+  state.wsAlive = false;
   const view = $('#browser-view');
   if (view) view.hidden = true;
-  state.wsAlive = false;
   // si terminó bien, quitar listeners del canvas para no seguir mandando input
   const canvas = $('#bv-canvas');
   if (canvas) { canvas.onpointerdown = null; canvas.onwheel = null; canvas.ontouchstart = null; canvas.ontouchmove = null; canvas.ontouchend = null; }
@@ -655,8 +843,27 @@ function setCapStatus(kind) {
   const text = $('#cap-status-text');
   box.hidden = false;
   $('#cap-log').hidden = false;
-  dot.className = 'dot' + (kind === 'live' ? ' live' : '');
-  text.textContent = kind === 'live' ? t('status_live') : kind === 'done' ? t('status_done') : kind === 'error' ? t('status_error') : t('cap_idle');
+  dot.className = 'dot' + (kind === 'live' ? ' live' : kind === 'waking' ? ' waking' : '');
+  text.textContent =
+    kind === 'live' ? t('status_live') :
+    kind === 'waking' ? t('waking_title') :
+    kind === 'done' ? t('status_done') :
+    kind === 'error' ? t('status_error') : t('cap_idle');
+  // flujo de modos: mientras haya sesión activa (o despertando) no se puede
+  // cambiar de modo ni lanzar otra captura — evita "probar los dos a la vez"
+  const busy = kind === 'live' || kind === 'waking';
+  setEngineLocked(busy);
+}
+
+/* Bloquea/desbloquea el selector de modo y el botón de captura. */
+function setEngineLocked(locked) {
+  const btn = $('#btn-start-capture');
+  const chips = [$('#chip-engine-auto'), $('#chip-engine-interactive')];
+  if (btn) {
+    btn.disabled = locked;
+    btn.title = locked ? t('engine_locked') : '';
+  }
+  chips.forEach(c => { if (c) c.disabled = locked; });
 }
 
 function logLine(kind, msg, show = true) {
