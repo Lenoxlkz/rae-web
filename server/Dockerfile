@@ -23,12 +23,18 @@ FROM python:3.12-slim
 # incluye. Sin este paquete, `playwright install` muere en el build con
 # "error while loading shared libraries: libatomic.so.1" (exit 127).
 # Se instala AQUÍ, antes de tocar Playwright (incidente 2026-12-04).
+#
+# xvfb: pantalla virtual para el modo headed opcional del interactivo
+# (RAE_INTERACTIVE_HEADED=1). Cloudflare Turnstile a veces entra en bucle de
+# recargas cuando el navegador da señales de headless; con Xvfb el Chrome es
+# headed de verdad. Instalado en la imagen pero solo consume memoria si el
+# env lo activa (en el plan free de 512 MB conviene dejarlo apagado).
 ARG OBSCURA_VERSION=v0.2.8
 ARG TARGETARCH
 RUN set -e; \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        curl ca-certificates libatomic1 libstdc++6 && \
+        curl ca-certificates libatomic1 libstdc++6 xvfb && \
     rm -rf /var/lib/apt/lists/*; \
     case "${TARGETARCH:-amd64}" in \
       arm64) OBSCURA_ARCH=aarch64 ;; \

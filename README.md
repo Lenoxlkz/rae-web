@@ -150,6 +150,8 @@ El resumen en 6 líneas (la guía completa con cada clic está en [docs/DEPLOY.m
 
 > El plan gratuito de Render duerme el servicio tras 15 minutos sin uso y lo despierta con la primera petición (tarda unos segundos). Para uso personal va sobrado.
 
+> **¿El sitio bloquea la IP de Render?** Existe la **Opción E: PocketHost** — tu propio móvil Android como servidor, con la IP de tu operador (residencial), sin Docker ni root. El repo ya trae `pockethost.yaml` y el servidor `main.py` (100% Python estándar) listos para importar. Guía completa paso a paso en [docs/DEPLOY.md](docs/DEPLOY.md), opción E.
+
 ---
 
 ## Para programadores: pruebas y API
@@ -194,6 +196,6 @@ Los avisos de atribución completos están en [NOTICE](NOTICE).
 
 **rae-web** is an open-source web app that turns any website's traffic into a **production-ready API client** in Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell or OpenAPI 3.0 — no AI agents, no installation, no advanced skills. Every website already has a hidden API behind it; rae-web captures the traffic you can see in DevTools (cURL or HAR) and turns it into a clean client that keeps working even when the site is redesigned, unlike a scraper.
 
-Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish).
+Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish). There is also a **PocketHost option**: the repo ships a `pockethost.yaml` manifest and a standard-library-only `main.py` server, so an unrooted Android phone can host the capture server on its own mobile/residential IP (fast HTTP engine; no in-page JavaScript, no interactive mode there).
 
 Verified end-to-end: 79 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.

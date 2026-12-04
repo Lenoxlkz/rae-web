@@ -18,9 +18,10 @@ Antes de empezar, conviene tener claro **qué vas a desplegar**:
 3. [Opción B · Tu propia PC con Docker](#opción-b--tu-propia-pc-con-docker)
 4. [Opción C · Cualquier VPS (servidor virtual)](#opción-c--cualquier-vps-servidor-virtual)
 5. [Opción D · Sin Docker, solo Python](#opción-d--sin-docker-solo-python)
-6. [Conectar la web con tu servidor](#conectar-la-web-con-tu-servidor)
-7. [Variables que puedes ajustar](#variables-que-puedes-ajustar)
-8. [Cuánto cuesta / límites del plan gratis](#cuánto-cuesta--límites-del-plan-gratis)
+6. [Opción E · Tu propio móvil con PocketHost (IP residencial)](#opción-e--tu-propio-móvil-con-pockethost-ip-residencial)
+7. [Conectar la web con tu servidor](#conectar-la-web-con-tu-servidor)
+8. [Variables que puedes ajustar](#variables-que-puedes-ajustar)
+9. [Cuánto cuesta / límites del plan gratis](#cuánto-cuesta--límites-del-plan-gratis)
 
 ---
 
@@ -180,6 +181,62 @@ O más directo, saltándote el script: `uvicorn app.main:app --host 0.0.0.0 --po
 
 ---
 
+## Opción E · Tu propio móvil con PocketHost (IP residencial)
+
+**Necesitas:** un móvil Android 10 (o superior) de 64 bits, y la app [PocketHost](https://github.com/Kehn-Marv/pockethost) instalada. Nada más: este servidor para PocketHost es 100% biblioteca estándar de Python, no instala ni compila nada.
+
+**Qué problema resuelve:** Render (y cualquier nube) sale a internet con una IP de datacenter, y algunos sitios las tratan con desconfianza: desafíos que se recargan solos, baneos temporales, muros. Tu móvil sale por la IP de tu operador (residencial/móvil), que es justo el tipo de IP que esos sitios consideran "gente normal". Las capturas que hace el servidor en tu móvil salen por tu IP.
+
+**La parte honesta — qué puede y qué no puede hacer en el móvil** (Android sin root no permite Docker ni ejecutar binarios, y PocketHost solo corre Python puro):
+
+| Función | En PocketHost |
+|---|---|
+| Modo rápido con motor `http` (sin navegador: descarga la página y sus recursos con cabeceras reales de Chrome) | ✅ Sí — y sale por la IP de tu móvil |
+| Interfaz web completa (Curar, generar código, proyectos) | ✅ Sí (la sirve el propio servidor) |
+| Modo interactivo (navegador embebido, pasar desafíos a mano) | ❌ No — Chrome no puede ejecutarse en Android sin root |
+| Ejecutar JavaScript del sitio | ❌ No — para muros con desafío activo, inyecta cookies (abajo) |
+| WebSocket de la vista embebida | ❌ No (solo lo usa el interactivo) |
+
+### Los pasos, uno a uno
+
+1. **Instala PocketHost en el móvil.** Entra a https://github.com/Kehn-Marv/pockethost → **Releases** y descarga el APK firmado (Android pedirá autorizar "instalar apps de fuentes desconocidas" la primera vez; es normal). PocketHost está en versión 0.1.0: funciona, pero es joven.
+2. **Trae este proyecto al móvil.** PocketHost importa proyectos desde ZIP, carpeta o repositorio Git (GitHub, GitLab, Gitea, Forgejo, Bitbucket). Lo más simple:
+   - En GitHub, este repo → botón verde **Code** → **Download ZIP**.
+   - PocketHost → **Projects** → **New** → importa ese ZIP.
+3. **Abre el proyecto.** PocketHost lee el `pockethost.yaml` que está en la raíz del repo (puerto 8100, health en `/api/health`, volumen `data` para las cookies). No pedirá instalar paquetes: no tiene ninguno.
+4. **Deploy → Start.** La primera vez Android te pedirá activar el **Modo hosting** (la app corre en segundo plano con una notificación permanente): acéptalo, y si te ofrece excluir la app de la optimización de batería, acéptalo también (si no, Android la dormirá y el servidor se caerá).
+5. **Comprueba que está vivo.** El proyecto muestra **Running** y su URL local (`http://127.0.0.1:8100/`). Si abres esa URL en el navegador del propio móvil verás la web de rae-web servida desde tu teléfono.
+6. **Conecta la web al servidor** (sigue en "Conectar la web con tu servidor", abajo):
+   - Si usas la web **en el mismo móvil**: URL del servidor = `http://127.0.0.1:8100`.
+   - Si usas la web desde otro dispositivo de tu Wi-Fi: PocketHost → **Sharing** → **Local network** → te da una URL HTTPS con token de acceso; esa es la que pones en la web.
+   - Para alcanzarlo desde internet (fuera de casa), PocketHost ofrece URLs públicas a través de un **relay** autoalojado en un servidor pequeño con IP pública (guía en `docs/RELAY.md` del proyecto PocketHost).
+7. **Captura como siempre:** pestaña **Capturar** → URL del sitio → **Iniciar captura**. Las llamadas entran a **Curar** y sigues el flujo normal.
+
+### Sitios con Cloudflare: inyecta las cookies (cf_clearance)
+
+Sin JavaScript, un desafío de Cloudflare no se puede pasar solo. El truco: pásalo una vez en el navegador de tu móvil y regálasela al servidor.
+
+1. En el Chrome del móvil, entra al sitio y pasa el desafío como siempre (check "no soy un robot" o el muro completo).
+2. Exporta las cookies del sitio con una extensión tipo *Get cookies.txt* / *Cookie editor*.
+3. Inyéctalas al servidor (este ejemplo es para la URL local; desde PC usa la URL del gateway/relay):
+   ```bash
+   curl -X POST http://127.0.0.1:8100/api/cookies \
+     -H "Content-Type: application/json" \
+     -d '{"domain":"zonatmo.net","user_agent":"<el User-Agent de tu Chrome móvil>","cookies":[{"name":"cf_clearance","value":"PÉGALA-AQUÍ","path":"/"}]}'
+   ```
+   - **El `user_agent` importa:** Cloudflare ata `cf_clearance` al User-Agent con el que se pasó el desafío. Si tu servidor usara su UA por defecto (Chrome de escritorio) y la cookie salió de tu Chrome móvil, el sitio la rechazaría. Con `user_agent` le dices al motor qué UA usar para ese dominio.
+4. A partir de aquí, las capturas de ese dominio llevan las cookies automáticamente. Se guardan en el volumen `data` y **sobreviven a reinicios y despliegues**.
+   - Ver dominios guardados: `GET /api/cookies` · Borrar un dominio: `DELETE /api/cookies/<dominio>`.
+   - `cf_clearance` caduca (normalmente en días/semanas): si el muro vuelve, repite del paso 1 al 3.
+
+> Recordatorio útil: si el sitio bloquea a Render por su IP de datacenter, este servidor en tu móvil es la vía limpia — y puedes tener ambos: Render para cuando sí responde, PocketHost para cuando se pone quisquilloso con la IP.
+
+### ¿Y si quiero el navegador interactivo de verdad?
+
+El interactivo necesita Chrome; Chrome necesita un PC, Docker o VPS (opciones A-D). En servidores Linux (Docker/VPS) puedes además probar el **modo headed**: la variable `RAE_INTERACTIVE_HEADED=1` abre Chrome con pantalla virtual Xvfb — Cloudflare Turnstile a veces entra en un bucle de recargas cuando detecta señales de headless, y con Xvfb el Chrome es de ventana de verdad. Consume algo más de memoria: en el plan free de Render (512 MB) conviene dejarlo apagado; en Docker/VPS con 1 GB+ va bien. La imagen Docker ya trae Xvfb instalado.
+
+---
+
 ## Conectar la web con tu servidor
 
 Sea cual sea la opción que elegiste, el último paso es el mismo:
@@ -187,6 +244,8 @@ Sea cual sea la opción que elegiste, el último paso es el mismo:
 1. Abre la web de rae-web (la publicada o tu copia).
 2. Pestaña **Capturar** → en *URL del servidor de captura* escribe la dirección de TU servidor:
    - Render: `https://rae-web-capture-xxxx.onrender.com`
+   - PocketHost (misma web y servidor en tu móvil): `http://127.0.0.1:8100`
+   - PocketHost compartido en Wi-Fi: la URL HTTPS con token que te da **Sharing** → **Local network**
    - PC local: `http://192.168.1.XX:8000` (desde el móvil, misma Wi-Fi)
    - VPS: `http://tu-ip:8000` o tu dominio
 3. Pon la web a capturar → **Iniciar captura** → espera → **Actualizar**.
@@ -207,16 +266,20 @@ Todas son opcionales; los valores por defecto sirven para el 99% de los casos. E
 | `RAE_MAX_SESSIONS` | `20` | Cuántas capturas simultáneas admite (límite anti-saturación) |
 | `RAE_MAX_RESPONSE_BODY` | `65536` | Tamaño máximo que guarda de cada respuesta (en bytes) |
 | `RAE_OBSCURA_WS` | (auto) | Dónde está el motor Obscura; el script de arranque lo configura solo |
+| `RAE_INTERACTIVE_HEADED` | `0` | `1` = Chrome interactivo con pantalla virtual Xvfb (anti-bucle de Turnstile; pide más RAM; Docker/VPS ya traen Xvfb) |
+
+En el servidor de PocketHost (opción E) las variables son otras y van en el `main.py` de la raíz: `RAE_HTTP_MAX_ASSETS` (máximo de recursos por captura, 40 por defecto) y `RAE_ALLOW_PRIVATE` (mismo sentido que arriba).
 
 ## Cuánto cuesta / límites del plan gratis
 
-| | Render free | Docker en tu PC | VPS |
-|---|---|---|---|
-| Precio | $0 | $0 | ~$4-6/mes |
-| Duerme tras 15 min sin uso | Sí (despierta en ~1 min) | No | No |
-| Horas de uso | 750 h/mes | Ilimitado | Ilimitado |
-| RAM | 512 MB | La de tu PC | La que contrates |
-| Ideal para | Probar y uso personal | Uso en casa | Uso serio/compartido |
+| | Render free | PocketHost en tu móvil | Docker en tu PC | VPS |
+|---|---|---|---|---|
+| Precio | $0 | $0 | $0 | ~$4-6/mes |
+| Duerme tras 15 min sin uso | Sí (despierta en ~1 min) | No (mientras el Modo hosting esté activo) | No | No |
+| IP de salida | Datacenter (algunos sitios la castigan) | Residencial/móvil (la mejor posible) | La de tu casa | Datacenter |
+| Interactivo (navegador embebido) | Sí | No (sin Chrome en Android) | Sí | Sí |
+| RAM | 512 MB | La de tu móvil | La de tu PC | La que contrates |
+| Ideal para | Probar y uso personal | Sitios quisquillosos con la IP | Uso en casa | Uso serio/compartido |
 
 ---
 

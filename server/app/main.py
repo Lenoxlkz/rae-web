@@ -25,6 +25,7 @@ import hashlib
 import os
 import queue
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -485,6 +486,42 @@ def capture_with_playwright(session: Session, wait_ms: int, max_calls: int) -> N
 FRAME_EVERY = 0.6
 
 
+def _ensure_xvfb() -> bool:
+    """Pantalla virtual para Chrome "headed" (RAE_INTERACTIVE_HEADED=1).
+
+    Cloudflare Turnstile a veces entra en un bucle de recargas cuando el
+    navegador reporta señales de headless, aunque el resto sea perfecto
+    (Chrome real, UA genuina). Con Xvfb el Chrome es headed de verdad: para
+    el sitio es un navegador con ventana. Es el equivalente, en el servidor,
+    al fix conocido de los WebView de Android (UA completa + quitar la
+    cabecera X-Requested-With que los delata).
+
+    - Env no puesto (por defecto) -> False (headless, como siempre).
+    - Env puesto y Xvfb instalado -> arranca Xvfb en :99 y devuelve True.
+    - Env puesto sin Xvfb -> aviso y False (la sesión sigue en headless).
+    """
+    if os.environ.get("RAE_INTERACTIVE_HEADED", "0") != "1":
+        return False
+    if os.environ.get("DISPLAY"):
+        return True   # ya hay pantalla (o el operador la puso a mano)
+    if not shutil.which("Xvfb"):
+        print("[rae-web] RAE_INTERACTIVE_HEADED=1 pero Xvfb no está instalado "
+              "(apt-get install xvfb); sigo en headless", flush=True)
+        return False
+    try:
+        subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x1024x24",
+                          "-nolisten", "tcp"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.8)   # dar tiempo al servidor X
+        os.environ["DISPLAY"] = ":99"
+        print("[rae-web] Chrome headed bajo Xvfb :99 (Turnstile no verá "
+              "señales de headless)", flush=True)
+        return True
+    except Exception as e:
+        print(f"[rae-web] no pude arrancar Xvfb ({e}); sigo en headless", flush=True)
+        return False
+
+
 def _new_chrome_page(p, url: str, viewport: dict | None = None):
     """Página de Chrome con perfil persistente del sitio.
 
@@ -495,18 +532,19 @@ def _new_chrome_page(p, url: str, viewport: dict | None = None):
     profile = _profile_dir(url)
     os.makedirs(profile, exist_ok=True)
     vp = viewport or INTERACTIVE_VIEWPORT
+    headless = not _ensure_xvfb()
     try:
         ctx = p.chromium.launch_persistent_context(
             user_data_dir=profile,
             channel="chrome",
-            headless=True,
+            headless=headless,
             args=CHROME_ARGS,
             viewport=vp,
         )
     except Exception:
         ctx = p.chromium.launch_persistent_context(
             user_data_dir=profile,
-            headless=True,
+            headless=headless,
             args=CHROME_ARGS,
             viewport=vp,
             user_agent=REAL_CHROME_UA,

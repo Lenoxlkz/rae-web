@@ -1,0 +1,45 @@
+# PocketHost · manifiesto del servidor de captura de rae-web
+#
+# PocketHost (https://github.com/Kehn-Marv/pockethost) convierte un móvil
+# Android sin root en un pequeño servidor: ejecuta este proyecto como proceso
+# Python supervisado, con health check, volumen persistente y reinicio
+# automático. El gran avance frente a Render: las capturas salen por la IP
+# residencial/móvil del teléfono, no por una IP de datacenter castigada.
+#
+# Referencia del formato: docs/MANIFEST.md del proyecto PocketHost.
+name: rae-web-capture
+runtime: python
+runtimeVersion: "3.14"
+
+# PocketHost ejecuta: python main.py --log-level info (en el directorio del
+# proyecto) y exporta el puerto http como $PORT.
+entrypoint: main.py
+
+ports:
+  - name: http
+    port: 8100
+
+# Volumen persistente: aquí se guardan las cookies inyectadas de Cloudflare
+# (site-cookies.json), que sobreviven a reinicios y despliegues. La primera
+# ruta se exporta como $POCKETHOST_DATA_DIR.
+volumes:
+  - name: data
+    path: data
+
+# PocketHost sondea esta ruta para decidir si el proyecto está sano.
+health:
+  type: http
+  path: /api/health
+  port: http
+  intervalSeconds: 30
+  timeoutSeconds: 5
+  gracePeriodSeconds: 15
+  unhealthyThreshold: 3
+
+# El servidor minimalista (main.py, 100% stdlib) es ligero; 256 MB sobran.
+resources:
+  memoryMb: 256
+
+restart:
+  policy: on-failure
+  maxRetries: 10
