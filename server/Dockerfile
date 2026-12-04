@@ -17,11 +17,18 @@ FROM python:3.12-slim
 
 # --- Obscura: descargar el binario oficial según la arquitectura -----------
 # (x86_64 en la mayoría de PCs y nubes; aarch64 en ARM / Apple Silicon)
+#
+# OJO con libatomic1: Playwright (>=1.65) enlaza su binario node contra
+# libatomic.so.1, y la imagen python:3.12-slim (Debian 13 "trixie") NO la
+# incluye. Sin este paquete, `playwright install` muere en el build con
+# "error while loading shared libraries: libatomic.so.1" (exit 127).
+# Se instala AQUÍ, antes de tocar Playwright (incidente 2026-12-04).
 ARG OBSCURA_VERSION=v0.2.8
 ARG TARGETARCH
 RUN set -e; \
     apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates && \
+    apt-get install -y --no-install-recommends \
+        curl ca-certificates libatomic1 libstdc++6 && \
     rm -rf /var/lib/apt/lists/*; \
     case "${TARGETARCH:-amd64}" in \
       arm64) OBSCURA_ARCH=aarch64 ;; \

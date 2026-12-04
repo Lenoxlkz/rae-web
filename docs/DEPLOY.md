@@ -98,6 +98,9 @@ Y lo más importante: **capturar una web ya no requiere DevTools ni PC** — pon
 
 ## Problemas comunes en Render y qué hacer
 
+**El build falla con "error while loading shared libraries: libatomic.so.1" (exit code 127).**
+Este error apareció el 4 de diciembre de 2026 y **ya está corregido en el repositorio**: la imagen base que usa el Dockerfile cambió de Debian 12 a Debian 13 por debajo (sin que nadie tocara nada), y la nueva ya no trae una librería (`libatomic.so.1`) que el instalador de Playwright necesita. Si tu fork se quedó con la versión vieja del Dockerfile, sincronízalo (**Sync fork** en GitHub) y vuelve a desplegar (**Manual Deploy → Deploy latest commit**). No perdiste nada: en tu intento fallido, la descarga de Obscura y las dependencias de Python sí funcionaron; solo fallaba ese paso.
+
 **El build falla con "out of memory" o se queda eterno en "Building".**
 El plan gratis tiene 512 MB de RAM y a veces la instalación de Chromium se atraganta. Entra a la página de tu servicio → **Settings** → pulsa **Manual Deploy** → **Clear build cache & deploy** y prueba otra vez. Suele bastar.
 
