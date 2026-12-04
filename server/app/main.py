@@ -82,6 +82,35 @@ SESSIONS: dict[str, Session] = {}
 LOCK = threading.Lock()
 
 
+class _LiveCalls:
+    """Llamadas visibles en vivo, compartidas entre el hilo capturador y el API.
+
+    Antes las llamadas solo se copiaban a session.calls al FINAL de la
+    captura: mientras la sesión estaba "live" el poll devolvía siempre 0,
+    y en la web parecía que no se capturaba nada (incidente "0 llamadas",
+    2026-12-04). Ahora cada petición se publica en el momento en que ocurre.
+    """
+
+    def __init__(self, session: Session, max_calls: int):
+        self._session = session
+        self._lock = threading.Lock()
+        self._max = max_calls
+        self._items: list[dict[str, Any]] = []
+        self._seen: set[str] = set()
+
+    def add(self, call: dict[str, Any]) -> None:
+        with self._lock:
+            if len(self._items) >= self._max or call["url"] in self._seen:
+                return
+            self._seen.add(call["url"])
+            self._items.append(call)
+            self._session.calls = list(self._items)  # snapshot visible al instante
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._items)
+
+
 class StartRequest(BaseModel):
     url: str
     engine: str = "auto"       # auto|obscura|playwright|mock
@@ -137,65 +166,121 @@ def check_target_url(url: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def capture_with_obscura(session: Session, wait_ms: int, max_calls: int) -> None:
-    """Captura usando el CDP de Obscura con Playwright como cliente."""
+def _record_call(live: "_LiveCalls", req) -> dict[str, Any] | None:
+    """Filtra y registra una petición; devuelve la llamada creada (o None)."""
+    rt = req.resource_type
+    if rt not in ("xhr", "fetch", "document", "other"):
+        return None
+    call = {
+        "id": str(uuid.uuid4())[:8],
+        "method": req.method,
+        "url": req.url,
+        "status": None,
+        "headers": dict(req.headers),
+        "query": _query_of(req.url),
+        "cookies": {},
+        "requestBody": req.post_data,
+        "requestBodyType": "json" if _looks_json(req.post_data) else ("raw" if req.post_data else None),
+        "responseBody": None,
+        "responseBodyType": None,
+        "responseHeaders": {},
+        "mimeType": None,
+        "startedAt": time.time(),
+        "durationMs": None,
+        "source": source_tag(),
+    }
+    live.add(call)
+    return call
+
+
+def _fill_response(call: dict[str, Any] | None, resp) -> None:
+    """Rellena status/cuerpo de la respuesta de una llamada registrada."""
+    if not call:
+        return
+    call["status"] = resp.status
+    call["mimeType"] = (resp.headers or {}).get("content-type", "")
+    call["responseHeaders"] = dict(resp.headers)
+    try:
+        body = resp.text()
+        if body and len(body) > MAX_RESPONSE_BODY:
+            body = body[:MAX_RESPONSE_BODY]
+        call["responseBody"] = body
+        call["responseBodyType"] = "json" if _looks_json(body) else "raw"
+    except Exception:
+        pass
+
+
+def _detect_block(session: Session) -> None:
+    """Marca la sesión como bloqueada por un muro anti-bot (Cloudflare etc.).
+
+    Señal: el documento principal llegó con 403/503 y el tráfico capturado
+    son solo llamadas de challenge (cdn-cgi/challenge-platform o turnstile).
+    Así la web puede explicarlo ("este sitio bloquea capturas") en lugar de
+    mostrar "0 llamadas" sin más contexto.
+    """
+    calls = session.calls
+    if not calls:
+        return
+    from urllib.parse import urlparse
+    target_host = urlparse(session.url).hostname or ""
+    doc = next((c for c in calls
+                if c["method"] == "GET"
+                and (urlparse(c["url"]).hostname or "") == target_host
+                and urlparse(c["url"]).path in ("", "/")), None)
+    challenge_traffic = any(
+        "cdn-cgi/challenge-platform" in c["url"] or "challenges.cloudflare.com" in c["url"]
+        for c in calls)
+    real_api = any(
+        "cdn-cgi" not in c["url"] and "challenge" not in c["url"]
+        and urlparse(c["url"]).hostname == target_host
+        and urlparse(c["url"]).path not in ("", "/")
+        for c in calls)
+    if doc and doc["status"] in (403, 503) and challenge_traffic and not real_api:
+        session.status = "error"
+        session.error = (
+            "blocked: el sitio bloquea la captura con un muro anti-bot "
+            "(Cloudflare). Prueba con otra URL, o abre la web en tu navegador, "
+            "pasa el challenge y copia las peticiones como cURL."
+        )
+
+
+def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
+                         launch: str) -> None:
+    """Núcleo común de captura: obscura (CDP) o playwright (Chromium local).
+
+    `launch` es "cdp" o "local". Las llamadas se publican en vivo vía
+    _LiveCalls: cada poll las ve al instante, sin esperar al final.
+    """
     from playwright.sync_api import sync_playwright
 
-    captured: dict[str, dict] = {}
+    live = _LiveCalls(session, max_calls)
+    pending: dict[str, dict[str, Any]] = {}
 
     with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(OBSCURA_WS, timeout=15000)
-        try:
+        if launch == "cdp":
+            browser = p.chromium.connect_over_cdp(OBSCURA_WS, timeout=15000)
             context = browser.contexts[0] if browser.contexts else browser.new_context()
+        else:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+        try:
             page = context.new_page()
 
             def on_request(req):
-                if len(captured) >= max_calls:
-                    return
-                rt = req.resource_type
-                if rt not in ("xhr", "fetch", "document", "other"):
-                    return
-                key = req.url
-                captured[key] = {
-                    "id": str(uuid.uuid4())[:8],
-                    "method": req.method,
-                    "url": req.url,
-                    "status": None,
-                    "headers": dict(req.headers),
-                    "query": _query_of(req.url),
-                    "cookies": {},
-                    "requestBody": req.post_data,
-                    "requestBodyType": "json" if _looks_json(req.post_data) else ("raw" if req.post_data else None),
-                    "responseBody": None,
-                    "responseBodyType": None,
-                    "responseHeaders": {},
-                    "mimeType": None,
-                    "startedAt": time.time(),
-                    "durationMs": None,
-                    "source": source_tag(),
-                }
+                call = _record_call(live, req)
+                if call:
+                    pending[req.url] = call
 
             def on_response(resp):
-                key = resp.url
-                call = captured.get(key)
-                if not call:
-                    return
-                call["status"] = resp.status
-                call["mimeType"] = (resp.headers or {}).get("content-type", "")
-                call["responseHeaders"] = dict(resp.headers)
-                try:
-                    body = resp.text()
-                    if body and len(body) > MAX_RESPONSE_BODY:
-                        body = body[:MAX_RESPONSE_BODY]
-                    call["responseBody"] = body
-                    call["responseBodyType"] = "json" if _looks_json(body) else "raw"
-                except Exception:
-                    pass
+                _fill_response(pending.get(resp.url), resp)
 
             page.on("request", on_request)
             page.on("response", on_response)
 
-            page.goto(session.url, wait_until="load", timeout=45000)
+            try:
+                page.goto(session.url, wait_until="load", timeout=45000)
+            except Exception:
+                pass  # timeout de navegación: conservamos lo capturado hasta ahora
             page.wait_for_timeout(wait_ms)
             try:
                 page.content()
@@ -207,80 +292,21 @@ def capture_with_obscura(session: Session, wait_ms: int, max_calls: int) -> None
             except Exception:
                 pass
 
-    session.calls = list(captured.values())
-    session.status = "done"
+    _detect_block(session)
+    if session.status != "error":
+        session.status = "done"
     session.finished_at = time.time()
     session.har = _har_of(session)
+
+
+def capture_with_obscura(session: Session, wait_ms: int, max_calls: int) -> None:
+    """Captura usando el CDP de Obscura con Playwright como cliente."""
+    _run_browser_capture(session, wait_ms, max_calls, launch="cdp")
 
 
 def capture_with_playwright(session: Session, wait_ms: int, max_calls: int) -> None:
     """Captura con Chromium local vía Playwright (respaldo)."""
-    from playwright.sync_api import sync_playwright
-
-    captured: dict[str, dict] = {}
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            context = browser.new_context()
-            page = context.new_page()
-
-            def on_request(req):
-                if len(captured) >= max_calls:
-                    return
-                rt = req.resource_type
-                if rt not in ("xhr", "fetch", "document", "other"):
-                    return
-                captured[req.url] = {
-                    "id": str(uuid.uuid4())[:8],
-                    "method": req.method,
-                    "url": req.url,
-                    "status": None,
-                    "headers": dict(req.headers),
-                    "query": _query_of(req.url),
-                    "cookies": {},
-                    "requestBody": req.post_data,
-                    "requestBodyType": "json" if _looks_json(req.post_data) else ("raw" if req.post_data else None),
-                    "responseBody": None,
-                    "responseBodyType": None,
-                    "responseHeaders": {},
-                    "mimeType": None,
-                    "startedAt": time.time(),
-                    "durationMs": None,
-                    "source": "playwright-chromium",
-                }
-
-            def on_response(resp):
-                call = captured.get(resp.url)
-                if not call:
-                    return
-                call["status"] = resp.status
-                call["mimeType"] = (resp.headers or {}).get("content-type", "")
-                call["responseHeaders"] = dict(resp.headers)
-                try:
-                    body = resp.text()
-                    if body and len(body) > MAX_RESPONSE_BODY:
-                        body = body[:MAX_RESPONSE_BODY]
-                    call["responseBody"] = body
-                    call["responseBodyType"] = "json" if _looks_json(body) else "raw"
-                except Exception:
-                    pass
-
-            page.on("request", on_request)
-            page.on("response", on_response)
-
-            page.goto(session.url, wait_until="load", timeout=45000)
-            page.wait_for_timeout(wait_ms)
-        finally:
-            try:
-                browser.close()
-            except Exception:
-                pass
-
-    session.calls = list(captured.values())
-    session.status = "done"
-    session.finished_at = time.time()
-    session.har = _har_of(session)
+    _run_browser_capture(session, wait_ms, max_calls, launch="local")
 
 
 def capture_with_mock(session: Session, wait_ms: int, max_calls: int) -> None:
@@ -393,6 +419,9 @@ def run_capture(session: Session, wait_ms: int, max_calls: int) -> None:
                 except Exception as e2:
                     session.status = "error"
                     session.error = f"obscura: {e} | playwright: {e2}"
+            # Nota: si _detect_block marcó "blocked:" (muro anti-bot), no hay
+            # excepción y no se reintenta con Chromium: el muro bloquea igual
+            # al navegador completo; el error explica qué hacer al usuario.
     except HTTPException:
         raise
     except Exception as e:
@@ -446,6 +475,9 @@ def _safe_run(session: Session, wait_ms: int, max_calls: int):
     except Exception as e:  # pragma: no cover
         session.status = "error"
         session.error = str(e)
+    # El hilo puede morir sin que nadie lo note; el GET de la sesión se
+    # asegura de que una sesión "live" sin actividad durante demasiado
+    # tiempo se marque como error y no se quede colgada para siempre.
 
 
 @app.get("/api/capture/{sid}")
@@ -459,6 +491,21 @@ def get_capture(sid: str):
                  if s.finished_at and time.time() - s.finished_at > CAPTURE_TIMEOUT_S * 10]
         for k in stale:
             SESSIONS.pop(k, None)
+        # reaper: sesión "live" sin terminar y sin actividad reciente => error.
+        # Sin esto, una captura que muere a medias (p. ej. el hilo capturador
+        # explota) queda "live" para siempre y el usuario ve 0 llamadas eternas.
+        for k, s in SESSIONS.items():
+            if s.status in ("starting", "live") and s.finished_at is None:
+                age = time.time() - s.created_at
+                limit = CAPTURE_TIMEOUT_S + 120  # navegación + wait + margen
+                if age > limit and not s.calls:
+                    s.status = "error"
+                    s.error = "timeout: la captura no produjo datos a tiempo"
+                    s.finished_at = time.time()
+                elif age > limit * 2:
+                    s.status = "error"
+                    s.error = "timeout: la captura excedió el tiempo máximo"
+                    s.finished_at = time.time()
     return session.public()
 
 

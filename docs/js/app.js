@@ -23,6 +23,8 @@ const state = {
   activeFileIdx: 0,
   serverUrl: localStorage.getItem('rae-server') || '',
   sessionId: null,
+  pollTimer: null,    // auto-refresh de la captura mientras esté activa
+  seenCallIds: new Set(),  // llamadas ya mostradas en el log (evita duplicados)
 };
 
 /* ------------------------------------------------------------------ */
@@ -72,8 +74,10 @@ const I18N = {
     toast_need_sel: 'Marca al menos una llamada en Curar.',
     toast_cleared: 'Todo limpio.',
     toast_no_server: 'Configura la URL del servidor de captura.',
-    toast_cap_started: sid => `Captura iniciada (${sid}). Toca "Actualizar" para ver el tráfico.`,
+    toast_cap_started: sid => `Captura iniciada (${sid}). El tráfico aparecerá aquí solo.`,
     toast_cap_done: n => `Captura terminada: ${n} llamadas. Ve a Curar.`,
+    toast_cap_empty: 'La captura terminó sin llamadas. La web quizá no hace peticiones propias o bloquea el acceso.',
+    toast_cap_blocked: 'Este sitio bloquea la captura con un muro anti-bot (Cloudflare). Ábrelo en tu navegador, pasa el challenge y copia las peticiones como cURL.',
     toast_cap_err: 'Fallo la captura. Revisa la URL del servidor y la consola.',
     toast_lang: 'Idioma cambiado.',
     empty_calls: 'Todavía no hay llamadas. Importa un cURL o un HAR.',
@@ -127,8 +131,10 @@ const I18N = {
     toast_need_sel: 'Check at least one call in Curate.',
     toast_cleared: 'All clear.',
     toast_no_server: 'Set the capture server URL first.',
-    toast_cap_started: sid => `Capture started (${sid}). Tap "Refresh" to see the traffic.`,
+    toast_cap_started: sid => `Capture started (${sid}). Traffic will show up here on its own.`,
     toast_cap_done: n => `Capture finished: ${n} calls. Go to Curate.`,
+    toast_cap_empty: 'The capture finished with no calls. The site may not make its own requests, or it blocks access.',
+    toast_cap_blocked: 'This site blocks captures with an anti-bot wall (Cloudflare). Open it in your browser, pass the challenge and copy the requests as cURL.',
     toast_cap_err: 'Capture failed. Check the server URL and console.',
     toast_lang: 'Language switched.',
     empty_calls: 'No calls yet. Import a cURL or a HAR.',
@@ -445,11 +451,13 @@ async function startCapture() {
   localStorage.setItem('rae-server', server);
   state.serverUrl = server;
   if (!target) { toast(t('toast_cap_err'), 'err'); return; }
+  stopAutoRefresh();               // por si había una captura anterior
+  state.seenCallIds = new Set();
   try {
     const resp = await fetch(`${server}/api/capture/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: target, engine: 'auto' }),
+      body: JSON.stringify({ url: target, engine: 'auto', wait_ms: 6000 }),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
@@ -457,6 +465,7 @@ async function startCapture() {
     setCapStatus('live');
     logLine('sys', `${state.sessionId} → ${target}`);
     toast(t('toast_cap_started')(state.sessionId), 'ok');
+    startAutoRefresh();            // el tráfico aparece solo, sin pulsar nada
   } catch (e) {
     console.error(e);
     toast(t('toast_cap_err'), 'err');
@@ -464,30 +473,67 @@ async function startCapture() {
   }
 }
 
-async function pollCapture() {
-  if (!state.sessionId) { toast(t('toast_no_server'), 'err'); return; }
+/* Auto-refresh: mientras la sesión esté activa, poll cada 3 s y log de
+   llamadas NUEVAS (por id). El botón "Actualizar" sigue ahí para forzar. */
+function startAutoRefresh() {
+  stopAutoRefresh();
+  state.pollTimer = setInterval(async () => {
+    if (!state.sessionId) { stopAutoRefresh(); return; }
+    const keep = await pollCapture(true);
+    if (!keep) stopAutoRefresh();
+  }, 3000);
+}
+
+function stopAutoRefresh() {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+}
+
+async function pollCapture(auto = false) {
+  if (!state.sessionId) { toast(t('toast_no_server'), 'err'); return false; }
   const server = state.serverUrl || $('#server-url').value.trim().replace(/\/+$/, '');
   try {
     const resp = await fetch(`${server}/api/capture/${state.sessionId}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    logLine('sys', `${data.status} · ${data.calls?.length || 0} llamadas`);
+    // log incremental: solo las llamadas que no habíamos visto
     if (Array.isArray(data.calls)) {
-      for (const c of data.calls) logLine('req', `${c.method} ${c.url}`);
+      for (const c of data.calls) {
+        if (!state.seenCallIds.has(c.id)) {
+          state.seenCallIds.add(c.id);
+          logLine('req', `${c.method} ${c.url}`);
+        }
+      }
     }
+    logLine('sys', `${data.status} · ${data.calls?.length || 0} llamadas`, !auto);
     if (data.status === 'done' || data.status === 'error') {
       setCapStatus(data.status);
+      stopAutoRefresh();
+      if (data.status === 'error' && data.error) {
+        if (data.error.startsWith('blocked:')) {
+          toast(t('toast_cap_blocked'), 'err');
+          logLine('sys', t('toast_cap_blocked'));
+        } else {
+          toast(t('toast_cap_err'), 'err');
+          logLine('sys', data.error);
+        }
+      }
       if (data.status === 'done' && data.calls?.length) {
         const res = { calls: data.calls.map(c => ({ ...c, selected: true })), errors: [], warnings: [] };
         importResult(res);
       }
-    } else {
-      setCapStatus('live');
+      if (data.status === 'done' && !data.calls?.length) {
+        toast(t('toast_cap_empty'), 'err');
+      }
+      return false;   // fin: no seguir refrescando
     }
+    setCapStatus('live');
+    return true;      // sigue viva: continuar auto-refresh
   } catch (e) {
     console.error(e);
     toast(t('toast_cap_err'), 'err');
     setCapStatus('error');
+    stopAutoRefresh();
+    return false;
   }
 }
 
@@ -501,7 +547,8 @@ function setCapStatus(kind) {
   text.textContent = kind === 'live' ? t('status_live') : kind === 'done' ? t('status_done') : kind === 'error' ? t('status_error') : t('cap_idle');
 }
 
-function logLine(kind, msg) {
+function logLine(kind, msg, show = true) {
+  if (!show) return;
   const box = $('#cap-log');
   const line = document.createElement('div');
   line.className = `log-line ${kind}`;

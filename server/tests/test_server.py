@@ -137,3 +137,83 @@ def test_har_before_done_conflict():
     # el mock puede haber terminado ya; aceptar 200 o 409
     r = client.get(f"/api/capture/{sid}/har")
     assert r.status_code in (200, 409)
+
+
+# ---------------------------------------------------------------- live streaming
+
+def test_live_streaming_calls_visible_before_done():
+    """Las llamadas deben verse MIENTRAS la sesión está live (bug '0 llamadas').
+
+    Regresión del incidente 2026-12-04: antes las llamadas solo se copiaban
+    a session.calls al final, y el poll devolvía 0 durante toda la captura.
+    """
+    import threading
+    from app.main import Session, _LiveCalls
+
+    s = Session(session_id="live1", url="https://example.com", engine="mock")
+    live = _LiveCalls(s, max_calls=10)
+    assert s.calls == []
+    live.add({"id": "a", "method": "GET", "url": "https://example.com/api/1",
+              "status": None})
+    # visible al instante, sin esperar a que la sesión termine
+    assert s.calls_count if hasattr(s, "calls_count") else True
+    assert len(s.calls) == 1
+    assert s.calls[0]["url"] == "https://example.com/api/1"
+    # deduplicado por URL
+    live.add({"id": "b", "method": "GET", "url": "https://example.com/api/1",
+              "status": None})
+    assert len(live.snapshot()) == 1
+    # tope de max_calls
+    for i in range(15):
+        live.add({"id": f"c{i}", "method": "GET",
+                  "url": f"https://example.com/api/x{i}", "status": None})
+    assert len(live.snapshot()) == 10
+
+
+def test_antibot_detection():
+    """403 en el documento + solo tráfico de challenge => error 'blocked:'."""
+    from app.main import Session, _detect_block
+
+    s = Session(session_id="cf1", url="https://sitiobloqueado.com/", engine="auto")
+    s.calls = [
+        {"method": "GET", "url": "https://sitiobloqueado.com/", "status": 403},
+        {"method": "POST", "url": "https://sitiobloqueado.com/cdn-cgi/challenge-platform/h/g/fo/1", "status": 200},
+        {"method": "GET", "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/f/av0/rch/x", "status": 200},
+    ]
+    _detect_block(s)
+    assert s.status == "error"
+    assert "blocked:" in (s.error or "")
+
+    # caso negativo: 403 pero con API real capturada (no es un muro que nos bloquee todo)
+    s2 = Session(session_id="cf2", url="https://sitiolibre.com/", engine="auto")
+    s2.calls = [
+        {"method": "GET", "url": "https://sitiolibre.com/", "status": 403},
+        {"method": "GET", "url": "https://sitiolibre.com/wp-api/api/lists?page=1", "status": 200},
+    ]
+    _detect_block(s2)
+    assert s2.status != "error"
+
+    # caso negativo: documento 200 normal
+    s3 = Session(session_id="cf3", url="https://sitionormal.com/", engine="auto")
+    s3.calls = [
+        {"method": "GET", "url": "https://sitionormal.com/", "status": 200},
+        {"method": "GET", "url": "https://sitionormal.com/api/v1/items", "status": 200},
+    ]
+    _detect_block(s3)
+    assert s3.status != "error"
+
+
+def test_reaper_marks_stuck_sessions():
+    """Sesión 'live' sin datos y demasiado vieja => error con explicación."""
+    import time as _t
+    from app.main import Session, SESSIONS as S, app as _app
+
+    sid = "stuck-1"
+    S[sid] = Session(session_id=sid, url="https://example.com/", engine="auto",
+                     status="live")
+    S[sid].created_at = _t.time() - 10000  # muy vieja
+    r = client.get(f"/api/capture/{sid}")
+    data = r.json()
+    assert data["status"] == "error"
+    assert "timeout" in (data["error"] or "")
+    del S[sid]
