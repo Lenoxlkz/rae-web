@@ -53,7 +53,10 @@ INTERACTIVE_VIEWPORT = {"width": 520, "height": 780}
 # Chrome lo más "normal" posible: sin --enable-automation (quita
 # navigator.webdriver) y sin AutomationControlled. Un Chrome real (channel
 # "chrome") aporta UA y userAgentData genuinos, clave para Turnstile.
+# --no-sandbox: los contenedores (Render) corren como root y Chrome se niega
+# a arrancar sin esta flag; en local como usuario normal es inocua.
 CHROME_ARGS = [
+    "--no-sandbox",
     "--disable-blink-features=AutomationControlled",
     "--disable-dev-shm-usage",
     "--disable-gpu",
