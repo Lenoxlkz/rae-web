@@ -3,19 +3,27 @@
 FastAPI que expone sesiones de captura de tráfico web usando:
   1. Obscura (Rust, ligero) vía CDP + Playwright como cliente de protocolo.
   2. Playwright + Chromium como respaldo.
-  3. Motor mock para pruebas sin red.
+  3. Chrome real con perfil persistente (cookies anti-bot guardadas por sitio).
+  4. Motor interactivo: Chrome visible en la web vía WebSocket para que el
+     usuario pase desafíos (Cloudflare Turnstile) con su propio clic.
+  5. Motor mock para pruebas sin red.
 
 Endpoints:
-  GET  /                    -> estado del servidor y motores disponibles
-  GET  /api/health          -> healthcheck
-  POST /api/capture/start   -> {url, engine?, wait_ms?} -> {session_id}
-  GET  /api/capture/{sid}   -> estado + llamadas capturadas (formato rae-web)
+  GET  /                       -> estado del servidor y motores disponibles
+  GET  /api/health             -> healthcheck
+  POST /api/capture/start      -> {url, engine?, wait_ms?} -> {session_id}
+  GET  /api/capture/{sid}      -> estado + llamadas capturadas (formato rae-web)
   POST /api/capture/{sid}/stop -> detiene la sesión
   GET  /api/capture/{sid}/har  -> descarga el HAR 1.2 de la sesión
+  WS   /ws/capture/{sid}       -> screencast + input del motor interactivo
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
 import os
+import queue
 import secrets
 import threading
 import time
@@ -23,7 +31,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -37,6 +45,21 @@ CAPTURE_TIMEOUT_S = float(os.environ.get("RAE_CAPTURE_TIMEOUT_S", "120"))
 MAX_SESSIONS = int(os.environ.get("RAE_MAX_SESSIONS", "20"))
 MAX_RESPONSE_BODY = int(os.environ.get("RAE_MAX_RESPONSE_BODY", str(64 * 1024)))
 ALLOWED_PRIVATE = os.environ.get("RAE_ALLOW_PRIVATE", "0") == "1"
+PROFILE_ROOT = os.environ.get("RAE_PROFILE_ROOT", "/tmp/rae-profiles")
+INTERACTIVE_MAX_S = float(os.environ.get("RAE_INTERACTIVE_MAX_S", "420"))
+INTERACTIVE_IDLE_S = float(os.environ.get("RAE_INTERACTIVE_IDLE_S", "150"))
+INTERACTIVE_VIEWPORT = {"width": 520, "height": 780}
+
+# Chrome lo más "normal" posible: sin --enable-automation (quita
+# navigator.webdriver) y sin AutomationControlled. Un Chrome real (channel
+# "chrome") aporta UA y userAgentData genuinos, clave para Turnstile.
+CHROME_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--mute-audio",
+    "--js-flags=--max-old-space-size=256",
+]
 
 app = FastAPI(title="rae-web capture server", version="1.0.0")
 app.add_middleware(
@@ -56,12 +79,18 @@ class Session:
     session_id: str
     url: str
     engine: str
-    status: str = "starting"      # starting|live|done|error
+    status: str = "starting"      # starting|live|error|done
     error: str | None = None
     calls: list[dict[str, Any]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     har: dict[str, Any] | None = None
+    # motor interactivo
+    interactive: bool = False
+    last_user_activity: float = 0.0   # último input del usuario (evita reaper)
+    page: Any = None                  # playwright Page (solo interactivo)
+    frames: "queue.Queue[bytes]" = field(default_factory=queue.Queue)  # screencast
+    input_q: "queue.Queue[dict]" = field(default_factory=queue.Queue)  # input del usuario
 
     def public(self, include_calls: bool = True) -> dict[str, Any]:
         out = {
@@ -69,6 +98,7 @@ class Session:
             "status": self.status,
             "url": self.url,
             "engine": self.engine,
+            "interactive": self.interactive,
             "calls_count": len(self.calls),
             "created_at": self.created_at,
             "error": self.error,
@@ -80,6 +110,8 @@ class Session:
 
 SESSIONS: dict[str, Session] = {}
 LOCK = threading.Lock()
+# sesiones interactivas activas: sid -> (event loop, task del screencast)
+INTERACTIVE: dict[str, tuple[Any, Any]] = {}
 
 
 class _LiveCalls:
@@ -113,9 +145,23 @@ class _LiveCalls:
 
 class StartRequest(BaseModel):
     url: str
-    engine: str = "auto"       # auto|obscura|playwright|mock
+    engine: str = "auto"       # auto|obscura|playwright|interactive|mock
     wait_ms: int = 4000
     max_calls: int = 200
+
+
+def _profile_dir(url: str) -> str:
+    """Directorio de perfil de Chrome por sitio: guarda cookies anti-bot.
+
+    Cloudflare entrega la cookie cf_clearance al pasar un challenge; con un
+    perfil persistente por sitio, ese "pase" sobrevive entre capturas: el
+    usuario pasa el Turnstile UNA vez y las siguientes capturas (también
+    las automáticas con auto) entran sin desafío.
+    """
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or "unknown"
+    digest = hashlib.sha256(url.encode()).hexdigest()[:10]
+    return os.path.join(PROFILE_ROOT, f"{host}-{digest}")
 
 
 # ---------------------------------------------------------------------------
@@ -244,27 +290,42 @@ def _detect_block(session: Session) -> None:
         )
 
 
+def _has_profile(url: str) -> bool:
+    """True si ya existe un perfil persistente para este sitio.
+
+    Eso significa que el usuario pasó el challenge interactivamente en su
+    momento y las cookies (cf_clearance) siguen ahí: el motor auto puede
+    usar Chrome con ese perfil y entrar sin muro.
+    """
+    profile = _profile_dir(url)
+    return os.path.isdir(profile) and os.listdir(profile) != []
+
+
 def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
                          launch: str) -> None:
-    """Núcleo común de captura: obscura (CDP) o playwright (Chromium local).
+    """Núcleo común de captura: obscura (CDP), chromium local o perfil Chrome.
 
-    `launch` es "cdp" o "local". Las llamadas se publican en vivo vía
-    _LiveCalls: cada poll las ve al instante, sin esperar al final.
+    `launch` es "cdp", "local" o "profile". Las llamadas se publican en
+    vivo vía _LiveCalls: cada poll las ve al instante, sin esperar al final.
     """
     from playwright.sync_api import sync_playwright
 
     live = _LiveCalls(session, max_calls)
     pending: dict[str, dict[str, Any]] = {}
+    ctx = None
 
     with sync_playwright() as p:
         if launch == "cdp":
             browser = p.chromium.connect_over_cdp(OBSCURA_WS, timeout=15000)
             context = browser.contexts[0] if browser.contexts else browser.new_context()
+        elif launch == "profile":
+            # Chrome con las cookies del usuario (challenge pasado antes)
+            ctx, context = _new_chrome_page(p, session.url)
         else:
             browser = p.chromium.launch(headless=True)
             context = browser.new_context()
         try:
-            page = context.new_page()
+            page = context.pages[0] if ctx else context.new_page()
 
             def on_request(req):
                 call = _record_call(live, req)
@@ -272,7 +333,7 @@ def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
                     pending[req.url] = call
 
             def on_response(resp):
-                _fill_response(pending.get(resp.url), resp)
+                _fill_response(pending.pop(resp.url, None), resp)
 
             page.on("request", on_request)
             page.on("response", on_response)
@@ -288,7 +349,10 @@ def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
                 pass
         finally:
             try:
-                browser.close()
+                if ctx:
+                    ctx.close()
+                else:
+                    browser.close()
             except Exception:
                 pass
 
@@ -307,6 +371,179 @@ def capture_with_obscura(session: Session, wait_ms: int, max_calls: int) -> None
 def capture_with_playwright(session: Session, wait_ms: int, max_calls: int) -> None:
     """Captura con Chromium local vía Playwright (respaldo)."""
     _run_browser_capture(session, wait_ms, max_calls, launch="local")
+
+
+# ---------------------------------------------------------------------------
+# Motor interactivo: Chrome visible en la web, el usuario pasa los challenges
+# ---------------------------------------------------------------------------
+
+# Frames del navegador embebido: el hilo capturador toma una captura cada
+# FRAME_EVERY s y la pone en session.frames; el WebSocket la envía al cliente.
+# (Se usó antes Page.startScreencast de CDP, pero solo emite al repintarse la
+# página: en una página estática el usuario no veía nada. Screenshot periódico
+# funciona siempre.)
+FRAME_EVERY = 0.6
+
+
+def _new_chrome_page(p, url: str, viewport: dict | None = None):
+    """Página de Chrome con perfil persistente del sitio.
+
+    Se prefiere Chrome real (channel="chrome"): UA y userAgentData genuinos,
+    clave para Cloudflare Turnstile. Si no está instalado, cae a Chromium
+    con UA de Chrome estable (mejor que nada, no idéntico).
+    """
+    profile = _profile_dir(url)
+    os.makedirs(profile, exist_ok=True)
+    vp = viewport or INTERACTIVE_VIEWPORT
+    try:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=profile,
+            channel="chrome",
+            headless=True,
+            args=CHROME_ARGS,
+            viewport=vp,
+        )
+    except Exception:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=profile,
+            headless=True,
+            args=CHROME_ARGS,
+            viewport=vp,
+            user_agent=REAL_CHROME_UA,
+        )
+    return ctx, ctx.pages[0] if ctx.pages else ctx.new_page()
+
+
+REAL_CHROME_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/132.0.6834.83 Safari/537.36"
+)
+
+
+def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> None:
+    """Hilo del motor interactivo: navega, sirve screencast, procesa input.
+
+    El input del usuario llega por WebSocket -> session.input_q, y ESTE hilo
+    (el dueño de la conexión Playwright) lo aplica a la página: la API sync
+    de Playwright no es thread-safe, así que solo este hilo la toca.
+
+    La sesión permanece "live" mientras el usuario interactúe o el challenge
+    esté pendiente; termina cuando el doc principal carga bien y hay
+    inactividad, o al alcanzar INTERACTIVE_MAX_S.
+    """
+    from playwright.sync_api import sync_playwright
+
+    live = _LiveCalls(session, max_calls)
+    pending: dict[str, dict[str, Any]] = {}
+    ctx = None
+
+    def apply_input(msg: dict) -> None:
+        page = session.page
+        if page is None:
+            return
+        try:
+            if msg["type"] == "click":
+                page.mouse.click(msg["x"], msg["y"])
+            elif msg["type"] == "scroll":
+                page.mouse.wheel(0, msg.get("deltaY", 300))
+            elif msg["type"] == "type":
+                page.keyboard.insert_text(msg.get("text", ""))
+            elif msg["type"] == "key":
+                page.keyboard.press(msg.get("key", "Enter"))
+            elif msg["type"] == "goto":
+                page.goto(msg["url"], wait_until="domcontentloaded", timeout=45000)
+        except Exception:
+            pass
+
+    try:
+        with sync_playwright() as p:
+            ctx, page = _new_chrome_page(p, session.url)
+            session.page = page
+
+            def on_request(req):
+                call = _record_call(live, req)
+                if call:
+                    pending[req.url] = call
+
+            def on_response(resp):
+                _fill_response(pending.pop(resp.url, None), resp)
+
+            page.on("request", on_request)
+            page.on("response", on_response)
+
+            try:
+                page.goto(session.url, wait_until="domcontentloaded", timeout=45000)
+            except Exception:
+                pass  # el challenge puede tardar; seguimos con el stream
+
+            session.status = "live"
+
+            deadline = time.time() + INTERACTIVE_MAX_S
+            idle_limit = max(wait_ms / 1000.0, 6.0)
+            doc_since: float | None = None
+            next_frame = 0.0
+            while time.time() < deadline:
+                # drenar input del usuario (no bloqueante)
+                try:
+                    while True:
+                        msg = session.input_q.get_nowait()
+                        apply_input(msg)
+                except queue.Empty:
+                    pass
+                if session.status in ("done", "error"):
+                    break                     # stop externo (endpoint /stop)
+                now = time.time()
+                if _doc_ok(session) and doc_since is None:
+                    doc_since = now
+                # doc OK + usuario un rato sin tocar => tenemos lo que necesitamos
+                if doc_since is not None:
+                    idle = now - (session.last_user_activity or doc_since)
+                    if idle > idle_limit:
+                        break
+                # frame del navegador para el cliente (si toca y hay cliente)
+                if now >= next_frame and session.frames.qsize() < 2:
+                    try:
+                        png = page.screenshot(type="jpeg", quality=55, timeout=2000)
+                        session.frames.put_nowait(png)
+                    except Exception:
+                        pass
+                    next_frame = now + FRAME_EVERY
+                time.sleep(0.15)
+
+            try:
+                page.content()
+            except Exception:
+                pass
+    except Exception as e:
+        session.status = "error"
+        session.error = f"interactive: {e}"
+    finally:
+        # CERRAR SIEMPRE: el perfil persistente guarda las cookies (cf_clearance)
+        # en disco al cerrar; si el proceso muere, se pierden. Esto permite que
+        # las capturas automáticas futuras del mismo sitio ya no vean el muro.
+        try:
+            if ctx:
+                ctx.close()
+        except Exception:
+            pass
+
+    _detect_block(session)
+    if session.status not in ("error", "done"):
+        session.status = "done"
+    session.finished_at = time.time()
+    session.har = _har_of(session)
+
+
+def _doc_ok(session: Session) -> bool:
+    """True si el documento principal ya llegó con estado 2xx/3xx."""
+    from urllib.parse import urlparse
+    target = urlparse(session.url).hostname or ""
+    for c in session.calls:
+        u = urlparse(c["url"])
+        if (u.hostname or "") == target and u.path in ("", "/") \
+                and c.get("status") and c["status"] < 400:
+            return True
+    return False
 
 
 def capture_with_mock(session: Session, wait_ms: int, max_calls: int) -> None:
@@ -409,7 +646,18 @@ def run_capture(session: Session, wait_ms: int, max_calls: int) -> None:
             capture_with_obscura(session, wait_ms, max_calls)
         elif engine == "playwright":
             capture_with_playwright(session, wait_ms, max_calls)
+        elif engine == "interactive":
+            capture_interactive_run(session, wait_ms, max_calls)
         else:  # auto
+            # 1. ¿perfil del sitio con challenge ya pasado? -> Chrome con esas
+            #    cookies entra directo, sin muro (cf_clearance persistida).
+            if _has_profile(session.url):
+                try:
+                    session.engine = "auto+profile"
+                    _run_browser_capture(session, wait_ms, max_calls, launch="profile")
+                    return
+                except Exception as e:
+                    print(f"[rae-web] perfil falló ({e}); fallback a obscura", flush=True)
             try:
                 capture_with_obscura(session, wait_ms, max_calls)
             except Exception as e:
@@ -458,9 +706,11 @@ def start_capture(req: StartRequest):
             raise HTTPException(429, "Demasiadas sesiones activas; espera e reintenta.")
         sid = secrets.token_hex(8)
         engine = req.engine
-        if engine not in ("auto", "obscura", "playwright", "mock"):
-            raise HTTPException(400, "Motor inválido: usa auto|obscura|playwright|mock")
+        if engine not in ("auto", "obscura", "playwright", "interactive", "mock"):
+            raise HTTPException(400, "Motor inválido: usa auto|obscura|playwright|interactive|mock")
         session = Session(session_id=sid, url=req.url, engine=engine, status="starting")
+        if engine == "interactive":
+            session.interactive = True
         SESSIONS[sid] = session
 
     th = threading.Thread(target=_safe_run, args=(session, req.wait_ms, req.max_calls), daemon=True)
@@ -497,6 +747,14 @@ def get_capture(sid: str):
         for k, s in SESSIONS.items():
             if s.status in ("starting", "live") and s.finished_at is None:
                 age = time.time() - s.created_at
+                if s.interactive:
+                    # sesiones interactivas: viven mientras el usuario actúe
+                    idle = time.time() - (s.last_user_activity or s.created_at)
+                    if idle > INTERACTIVE_IDLE_S or age > INTERACTIVE_MAX_S * 2:
+                        s.status = "error"
+                        s.error = "timeout: sesión interactiva inactiva demasiado tiempo"
+                        s.finished_at = time.time()
+                    continue
                 limit = CAPTURE_TIMEOUT_S + 120  # navegación + wait + margen
                 if age > limit and not s.calls:
                     s.status = "error"
@@ -517,6 +775,78 @@ def stop_capture(sid: str):
     session.status = "done"
     session.finished_at = time.time()
     return session.public(include_calls=False)
+
+
+# ---------------------------------------------------------------------------
+# WebSocket del motor interactivo: frames del navegador + input del usuario
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/capture/{sid}")
+async def ws_capture(ws: WebSocket, sid: str):
+    """Canal del navegador embebido.
+
+    Servidor -> cliente: frames JPEG (bytes) del screencast de la página.
+    Cliente -> servidor: JSON {type: "click"|"type"|"scroll"|"key"|"goto"}.
+
+    El input se encola en session.input_q y el hilo capturador lo aplica a
+    la página (la API sync de Playwright no es thread-safe: solo su hilo
+    dueño la toca). Cada input marca actividad reciente del usuario.
+    """
+    session = SESSIONS.get(sid)
+    if not session or not session.interactive:
+        await ws.close(code=4404)
+        return
+    await ws.accept()
+
+    # el hilo capturador aún puede estar arrancando el navegador
+    for _ in range(100):
+        if session.page is not None or session.status in ("done", "error"):
+            break
+        await asyncio.sleep(0.1)
+    if session.page is None:
+        await ws.close(code=4410)
+        return
+
+    import json as _json
+
+    async def sender():
+        """Manda frames del navegador; termina cuando la sesión muere."""
+        import queue as _q
+        while True:
+            try:
+                frame = await asyncio.to_thread(session.frames.get, True, 0.5)
+            except _q.Empty:
+                if session.status in ("done", "error"):
+                    return
+                continue
+            if frame is None:
+                if session.status in ("done", "error"):
+                    return
+                continue
+            try:
+                await ws.send_bytes(frame)
+            except Exception:
+                return
+
+    send_task = asyncio.create_task(sender())
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = _json.loads(raw)
+            except Exception:
+                continue
+            if msg.get("type") not in ("click", "type", "scroll", "key", "goto"):
+                continue
+            session.last_user_activity = time.time()
+            session.input_q.put_nowait(msg)
+            if session.status in ("done", "error"):
+                break
+    except Exception:
+        pass  # cliente desconectado
+    finally:
+        send_task.cancel()
+        INTERACTIVE.pop(sid, None)
 
 
 @app.get("/api/capture/{sid}/har")

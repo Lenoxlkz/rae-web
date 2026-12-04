@@ -78,9 +78,32 @@
           <button class="btn primary" id="btn-start-capture" data-i18n="btn_capture">Iniciar captura</button>
           <button class="btn" id="btn-poll-capture" data-i18n="btn_refresh">Actualizar</button>
         </div>
+        <!-- selector de motor: auto (rápido) o interactivo (pasa challenges) -->
+        <div class="engine-row" id="engine-row">
+          <label class="field" data-i18n="cap_engine">Modo de captura</label>
+          <div class="chip-row">
+            <button class="chip active" id="chip-engine-auto" data-i18n="cap_engine_auto">Rápido (automático)</button>
+            <button class="chip" id="chip-engine-interactive" data-i18n="cap_engine_inter">Interactivo (pasa desafíos)</button>
+          </div>
+        </div>
         <div class="cap-status" id="cap-status-box" hidden>
           <div class="dot" id="cap-dot"></div>
           <div id="cap-status-text" data-i18n="cap_idle">Sin captura activa</div>
+        </div>
+        <!-- navegador embebido del motor interactivo -->
+        <div class="browser-view" id="browser-view" hidden>
+          <div class="bv-bar">
+            <span class="dot live" id="bv-dot"></span>
+            <span id="bv-url" class="bv-url">…</span>
+          </div>
+          <div class="bv-canvas-wrap" id="bv-canvas-wrap">
+            <canvas id="bv-canvas" width="520" height="780"></canvas>
+            <div class="bv-hint" id="bv-hint" data-i18n="bv_hint">Si aparece un desafío (Cloudflare), tócalo aquí para pasarlo</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn small" id="btn-bv-refresh" data-i18n="bv_refresh">Refrescar vista</button>
+            <button class="btn small danger" id="btn-bv-stop" data-i18n="bv_stop">Terminar y capturar</button>
+          </div>
         </div>
         <div class="log-box" id="cap-log" hidden></div>
       </div>

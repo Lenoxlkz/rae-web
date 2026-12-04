@@ -491,6 +491,61 @@ kbd {
   font-size: 0.78em;
 }
 
+/* ---------- Navegador embebido (motor interactivo) ---------- */
+.engine-row { margin-top: 12px; }
+.chip-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.chip-row .chip { min-height: 38px; }
+
+.browser-view {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  margin: 12px 0;
+  background: var(--bg-elev);
+}
+.bv-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #0a0e16;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.75rem;
+  color: var(--text-dim);
+}
+.bv-url {
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: ltr;
+}
+.bv-canvas-wrap { position: relative; }
+#bv-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #fff;
+  touch-action: manipulation;   /* evita zoom por doble tap al clicar */
+  cursor: pointer;
+}
+.bv-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  background: rgba(10, 14, 22, 0.85);
+  color: var(--text);
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 0.75rem;
+  pointer-events: none;
+  transition: opacity .4s;
+  max-width: 90%;
+  text-align: center;
+}
+.bv-hint.hide { opacity: 0; }
+
 /* ---------- Responsivo ---------- */
 @media (min-width: 640px) {
   main { padding: 24px 20px 100px; }

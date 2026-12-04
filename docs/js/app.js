@@ -25,6 +25,9 @@ const state = {
   sessionId: null,
   pollTimer: null,    // auto-refresh de la captura mientras esté activa
   seenCallIds: new Set(),  // llamadas ya mostradas en el log (evita duplicados)
+  engineMode: 'auto',      // 'auto' | 'interactive'
+  ws: null,                // WebSocket del navegador embebido
+  wsAlive: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -42,6 +45,11 @@ const I18N = {
     btn_paste_har: 'Pegar texto HAR', btn_capture: 'Iniciar captura', btn_refresh: 'Actualizar',
     cap_label: 'URL del servidor de captura (opcional, despliegue propio)',
     cap_url_label: 'Web a capturar', cap_idle: 'Sin captura activa',
+    cap_engine: 'Modo de captura',
+    cap_engine_auto: 'Rápido (automático)',
+    cap_engine_inter: 'Interactivo (pasa desafíos)',
+    bv_hint: 'Si aparece un desafío (Cloudflare), tócalo aquí para pasarlo',
+    bv_refresh: 'Refrescar vista', bv_stop: 'Terminar y capturar',
     proj_title: 'Proyecto', proj_hint: 'Nombre y origen del tráfico',
     proj_name: 'Nombre del proyecto', btn_save: 'Guardar proyecto', btn_clear: 'Limpiar todo',
     cur_title: 'Curar el tráfico', cur_hint: 'Elige qué llamadas se convierten en funciones de tu cliente',
@@ -99,6 +107,11 @@ const I18N = {
     btn_paste_har: 'Paste HAR text', btn_capture: 'Start capture', btn_refresh: 'Refresh',
     cap_label: 'Capture server URL (optional, self-hosted)',
     cap_url_label: 'Website to capture', cap_idle: 'No active capture',
+    cap_engine: 'Capture mode',
+    cap_engine_auto: 'Fast (automatic)',
+    cap_engine_inter: 'Interactive (pass challenges)',
+    bv_hint: 'If a challenge appears (Cloudflare), tap it here to pass it',
+    bv_refresh: 'Refresh view', bv_stop: 'Finish & capture',
     proj_title: 'Project', proj_hint: 'Name and traffic source',
     proj_name: 'Project name', btn_save: 'Save project', btn_clear: 'Clear all',
     cur_title: 'Curate the traffic', cur_hint: 'Choose which calls become functions in your client',
@@ -451,21 +464,23 @@ async function startCapture() {
   localStorage.setItem('rae-server', server);
   state.serverUrl = server;
   if (!target) { toast(t('toast_cap_err'), 'err'); return; }
-  stopAutoRefresh();               // por si había una captura anterior
+  stopAutoRefresh();
+  closeBrowserView();
   state.seenCallIds = new Set();
+  const interactive = state.engineMode === 'interactive';
   try {
     const resp = await fetch(`${server}/api/capture/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: target, engine: 'auto', wait_ms: 6000 }),
+      body: JSON.stringify({ url: target, engine: interactive ? 'interactive' : 'auto', wait_ms: 6000 }),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.sessionId = data.session_id;
     setCapStatus('live');
-    logLine('sys', `${state.sessionId} → ${target}`);
-    toast(t('toast_cap_started')(state.sessionId), 'ok');
-    startAutoRefresh();            // el tráfico aparece solo, sin pulsar nada
+    logLine('sys', `${state.sessionId} → ${target}${interactive ? ' · interactivo' : ''}`);
+    if (interactive) openBrowserView(server, target);
+    startAutoRefresh();
   } catch (e) {
     console.error(e);
     toast(t('toast_cap_err'), 'err');
@@ -508,6 +523,7 @@ async function pollCapture(auto = false) {
     if (data.status === 'done' || data.status === 'error') {
       setCapStatus(data.status);
       stopAutoRefresh();
+      closeBrowserView(data.status);
       if (data.status === 'error' && data.error) {
         if (data.error.startsWith('blocked:')) {
           toast(t('toast_cap_blocked'), 'err');
@@ -535,6 +551,102 @@ async function pollCapture(auto = false) {
     stopAutoRefresh();
     return false;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Navegador embebido (motor interactivo)                              */
+/* ------------------------------------------------------------------ */
+
+/* El servidor abre Chrome con la web objetivo y nos envía frames JPEG.
+   Los pintamos en un canvas y devolvemos clics/scroll/teclado por el
+   mismo WebSocket: así el usuario puede pasar desafíos de Cloudflare
+   con su propio dedo mientras el servidor graba el tráfico. */
+function openBrowserView(server, target) {
+  const view = $('#browser-view');
+  const canvas = $('#bv-canvas');
+  const hint = $('#bv-hint');
+  view.hidden = false;
+  $('#bv-url').textContent = target;
+  hint.classList.remove('hide');
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const proto = server.startsWith('https') ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}`);
+  ws.binaryType = 'arraybuffer';
+  state.ws = ws;
+  state.wsAlive = false;
+
+  ws.onopen = () => { state.wsAlive = true; };
+  ws.onclose = () => { state.wsAlive = false; };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') return;
+    const blob = new Blob([ev.data], { type: 'image/jpeg' });
+    const img = new Image();
+    img.onload = () => {
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width;
+        canvas.height = img.height;
+      }
+      ctx.drawImage(img, 0, 0);
+      hint.classList.add('hide');
+      URL.revokeObjectURL(img.src);
+    };
+    img.src = URL.createObjectURL(blob);
+  };
+
+  // input: clic -> coordenadas de página escaladas al canvas
+  const sendInput = (obj) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  };
+  const toPage = (evx, evy) => {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.round((evx - r.left) / r.width * canvas.width);
+    const y = Math.round((evy - r.top) / r.height * canvas.height);
+    return { x, y };
+  };
+  canvas.onpointerdown = (e) => {
+    e.preventDefault();
+    const { x, y } = toPage(e.clientX, e.clientY);
+    sendInput({ type: 'click', x, y });
+  };
+  // scroll con rueda o dedo (touchmove vertical -> wheel)
+  canvas.onwheel = (e) => {
+    e.preventDefault();
+    sendInput({ type: 'scroll', deltaY: Math.sign(e.deltaY) * 240 });
+  };
+  let touchStartY = null;
+  canvas.ontouchstart = (e) => { touchStartY = e.touches[0].clientY; };
+  canvas.ontouchmove = (e) => {
+    if (touchStartY === null) return;
+    e.preventDefault();
+    const dy = touchStartY - e.touches[0].clientY;
+    if (Math.abs(dy) > 28) {
+      sendInput({ type: 'scroll', deltaY: Math.round(dy) });
+      touchStartY = e.touches[0].clientY;
+    }
+  };
+  canvas.ontouchend = () => { touchStartY = null; };
+  // teclado: una barra de URL sencilla para navegar dentro de la vista
+  $('#btn-bv-refresh').onclick = () => sendInput({ type: 'goto', url: $('#capture-url').value.trim() });
+  $('#btn-bv-stop').onclick = async () => {
+    try { await fetch(`${server}/api/capture/${state.sessionId}/stop`, { method: 'POST' }); } catch { /* ignore */ }
+    pollCapture();
+  };
+}
+
+function closeBrowserView(status = '') {
+  if (state.ws) {
+    try { state.ws.close(); } catch { /* ignore */ }
+    state.ws = null;
+  }
+  const view = $('#browser-view');
+  if (view) view.hidden = true;
+  state.wsAlive = false;
+  // si terminó bien, quitar listeners del canvas para no seguir mandando input
+  const canvas = $('#bv-canvas');
+  if (canvas) { canvas.onpointerdown = null; canvas.onwheel = null; canvas.ontouchstart = null; canvas.ontouchmove = null; canvas.ontouchend = null; }
+  if (status) logLine('sys', status);
 }
 
 function setCapStatus(kind) {
@@ -613,8 +725,19 @@ function bindEvents() {
   });
   // captura
   $('#btn-start-capture').addEventListener('click', startCapture);
-  $('#btn-poll-capture').addEventListener('click', pollCapture);
+  $('#btn-poll-capture').addEventListener('click', () => pollCapture());
   $('#server-url').value = state.serverUrl;
+  // selector de motor: rápido vs interactivo
+  $('#chip-engine-auto').addEventListener('click', () => {
+    state.engineMode = 'auto';
+    $('#chip-engine-auto').classList.add('active');
+    $('#chip-engine-interactive').classList.remove('active');
+  });
+  $('#chip-engine-interactive').addEventListener('click', () => {
+    state.engineMode = 'interactive';
+    $('#chip-engine-interactive').classList.add('active');
+    $('#chip-engine-auto').classList.remove('active');
+  });
   // proyecto
   $('#btn-save-project').addEventListener('click', saveProject);
   $('#btn-clear-all').addEventListener('click', () => {

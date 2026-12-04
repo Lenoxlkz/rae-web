@@ -42,10 +42,13 @@ RUN set -e; \
     rm -rf /tmp/obscura.tar.gz /tmp/obscura
 
 # --- Python + dependencias --------------------------------------------------
+# Chromium (respaldo ligero) + Google Chrome estable (motor interactivo:
+# UA/userAgentData reales, necesarios para pasar Cloudflare Turnstile).
 WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -m playwright install chromium --with-deps
+    && python -m playwright install chromium --with-deps \
+    && python -m playwright install chrome --with-deps
 
 # --- Código de la API -------------------------------------------------------
 COPY app/ ./app/
