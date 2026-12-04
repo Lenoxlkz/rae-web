@@ -231,6 +231,54 @@ Sin JavaScript, un desafío de Cloudflare no se puede pasar solo. El truco: pás
 
 > Recordatorio útil: si el sitio bloquea a Render por su IP de datacenter, este servidor en tu móvil es la vía limpia — y puedes tener ambos: Render para cuando sí responde, PocketHost para cuando se pone quisquilloso con la IP.
 
+### Problemas de PocketHost y su solución
+
+#### El despliegue se queda en "Reintentando..." con `CANNOT LINK EXECUTABLE ... libpocketpython.so: can't enable GNU RELRO protection ... Out of memory`
+
+Este error **no es culpa de tu proyecto** y **no lo causa la memoria que pusiste en el manifiesto** (ni `memoryMb: 256` ni otro valor lo arregla ni lo empeora). Lo que falla es el *lanzador nativo* de PocketHost (el ejecutable que arranca Python), y falla **antes de ejecutar una sola línea de tu código**: el enlazador de Android no logra aplicar la protección RELRO a su binario y aborta el arranque.
+
+El "Out of memory" del mensaje es **engañoso** (el mismo texto aparece documentado en otros proyectos nativos de Android, p. ej. ffmpeg-kit y Termux, donde resultó no ser falta de RAM). Las causas reales conocidas, en orden de probabilidad:
+
+1. **El proceso se apagó solo antes del crash (tu caso).** Eso apunta al *memory killer* de Android: "la primera vez arrancó bien, luego se apagó y se detuvo" es el síntoma clásico de Android matando el proceso del workload por presión de memoria del sistema, no de un error del proyecto. Cuando PocketHost intenta relanzarlo, el teléfono sigue ahogado y el enlazador ya no encuentra memoria libre ni para arrancar el lanzador (que apenas pesa unos KB), y de ahí el `Out of memory` del RELRO. Los reintentos cada vez más espaciados (1.8 s → 2.3 s → 7 s → ...) son la estrategia normal de *back-off*; no es que "se trabe", es que está esperando más entre intento e intento porque los anteriores fallaron.
+2. **Falta de RAM libre real** (móvil con poca memoria o muchas apps en segundo plano). Cierra apps, reinicia el móvil y reintenta.
+3. **Kernel de 16 KB de tamaño de página** (móviles con Android 15+ y kernel moderno). El lanzador de PocketHost 0.1.0 ya está compilado con alineación de 16 KB, así que esto es menos probable, pero si tu móvil es de esos y nada más funciona, es la causa a investigar (en ffmpeg-kit ese mismo error era exactamente esto: un segmento RELRO desalineado, no RAM).
+4. **Bug del propio PocketHost 0.1.0 en arm64 físico.** Su documentación de pruebas (TESTING.md) solo registra pruebas en **emulador x86_64**; tu teléfono físico arm64 es territorio menos probado. Con 3 días de vida y cero issues en GitHub, puede que seas el primero en reportarlo.
+
+**Qué hacer, en orden:**
+
+1. **Reinicia el móvil** (libera la memoria que el linker no encontraba; el RELRO de arranque casi siempre vuelve a funcionar) y arranca el proyecto de nuevo. Si vuelve a morir al rato, ve al punto 3.
+2. **Reduce la presión de memoria:** cierra apps pesadas, quita el proyecto de la pantalla de "recientes" (o congélalo si tu ROM lo permite) y verifica que PocketHost está exenta de optimización de batería (Android → Ajustes → Batería → Sin restricciones para PocketHost).
+3. **Reporta el fallo a PocketHost:** en GitHub → **Issues** → **New issue**, pega los logs completos (los que empiezan `CANNOT LINK EXECUTABLE ... RELRO ... Out of memory`) y añade tu modelo de móvil, versión de Android y si el kernel es de 16 KB (`adb shell getconf PAGESIZE` → `16384` lo confirma). Es un fallo del lanzador de la app, no de tu proyecto; con tu reporte pueden corregirlo (y probablemente ya hay un APK más nuevo: mira **Releases**).
+4. **Mientras tanto, plan B en el mismo móvil: Termux.** Todo este proyecto también corre en [Termux](https://termux.dev) (Python puro, sin root):
+   ```bash
+   pkg install python git
+   git clone https://github.com/TU-USUARIO/rae-web.git && cd rae-web
+   PORT=8100 python main.py
+   ```
+   Misma ventaja de IP residencial, mismo `main.py`, mismas cookies de Cloudflare en `data/`. Diferencias: no hay health check automático ni reinicio (si Android mata el proceso, lo relanzas tú), y hay que darle a Termux el permiso *Wakelock* (botón *Acquire wakelock* en la notificación) para que Android no lo duerma. Para que sobreviva al cierre de la app, ejecútalo dentro de `tmux` (`pkg install tmux`) o con `termux-wake-lock` activado.
+
+#### La URL "Este dispositivo" (`http://127.0.0.1:8100`) no funciona
+
+- Si el proyecto está **detenido o reintentando** (el caso del error RELRO de arriba): no hay nada escuchando en el 8100. Arranca el proyecto primero.
+- Si el proyecto está **Running** y aun así no abre: la URL solo funciona **en el navegador del propio móvil** (127.0.0.1 = "este dispositivo"). Desde otro dispositivo usa la URL de **Sharing → Local network**.
+- El propio PocketHost avisa: *todos* los workloads son alcanzables por otras apps del teléfono en los puertos loopback. Eso incluye a otras apps, no solo a tu navegador: cualquier app del móvil podría hablar con el servidor. Por eso este proyecto escucha en loopback y el gateway con token es la única puerta a la LAN.
+
+#### La URL "Local Network" (`https://192.168.x.x:9443`) no funciona
+
+Tres cosas distintas se mezclan aquí; compruébalas en este orden:
+
+1. **Falta el token (lo más común).** El gateway de LAN de PocketHost **exige un token de acceso en cada petición HTTP**: sin él responde `401`, y la web no puede hablar con el servidor. PocketHost lo muestra en **Sharing → Local network**. Desde la versión de la web que publica este repo, pégalo junto a la URL en *URL del servidor de captura*, separado por `#`:
+   ```
+   https://192.168.40.189:9443#EL-TOKEN-QUE-TE-DIO-POCKETHOST
+   ```
+   La web lo manda automáticamente como cabecera `X-PocketHost-Token` en cada llamada (health, start, poll). El token se queda en tu navegador (`localStorage`) y solo viaja hacia tu móvil.
+   - Comprobación rápida desde una terminal del PC: `curl -k -H "X-PocketHost-Token: EL-TOKEN" https://192.168.40.189:9443/api/health` → debe devolver `{"ok":true,...}`.
+2. **Certificado autofirmado.** El gateway usa un certificado firmado por el propio móvil, así que el navegador muestra un aviso la primera vez. Acepta el riesgo (es tu móvil) comparando la huella que muestra el navegador con la que PocketHost enseña en **Sharing** si quieres estar seguro. Nota: la web publicada (HTTPS) no puede llamar a un `https://` con cert autofirmado sin aceptarlo antes — si te bloquea, abre la URL del gateway una vez en otra pestaña, acepta el aviso, y vuelve.
+3. **Proyecto parado.** Si el workload no está en estado RUNNING, el gateway responde `503 Service Unavailable` aunque el token sea correcto. Arranca el proyecto primero.
+4. **Móvil y PC en la misma red.** La IP `192.168.40.189` solo es alcanzable desde la misma Wi-Fi (o VPN) del móvil. Si estás en otra red o con datos móviles, usa el relay público o espera a llegar a casa.
+
+> El modo interactivo (navegador embebido) **no funciona vía gateway LAN** en PocketHost 0.1.0: el gateway exige el token por cabecera, y los WebSockets del navegador no pueden mandar cabeceras. Usa el modo **Rápido**, o abre la web directamente en `http://127.0.0.1:8100` en el propio móvil (ahí todo funciona, sin gateway).
+
 ### ¿Y si quiero el navegador interactivo de verdad?
 
 El interactivo necesita Chrome; Chrome necesita un PC, Docker o VPS (opciones A-D). En servidores Linux (Docker/VPS) puedes además probar el **modo headed**: la variable `RAE_INTERACTIVE_HEADED=1` abre Chrome con pantalla virtual Xvfb — Cloudflare Turnstile a veces entra en un bucle de recargas cuando detecta señales de headless, y con Xvfb el Chrome es de ventana de verdad. Consume algo más de memoria: en el plan free de Render (512 MB) conviene dejarlo apagado; en Docker/VPS con 1 GB+ va bien. La imagen Docker ya trae Xvfb instalado.
@@ -245,7 +293,7 @@ Sea cual sea la opción que elegiste, el último paso es el mismo:
 2. Pestaña **Capturar** → en *URL del servidor de captura* escribe la dirección de TU servidor:
    - Render: `https://rae-web-capture-xxxx.onrender.com`
    - PocketHost (misma web y servidor en tu móvil): `http://127.0.0.1:8100`
-   - PocketHost compartido en Wi-Fi: la URL HTTPS con token que te da **Sharing** → **Local network**
+   - PocketHost compartido en Wi-Fi: la URL HTTPS con token que te da **Sharing** → **Local network**, pegada como `https://192.168.40.189:9443#EL-TOKEN` (el token va tras una `#`; la web lo manda sola en cada petición)
    - PC local: `http://192.168.1.XX:8000` (desde el móvil, misma Wi-Fi)
    - VPS: `http://tu-ip:8000` o tu dominio
 3. Pon la web a capturar → **Iniciar captura** → espera → **Actualizar**.

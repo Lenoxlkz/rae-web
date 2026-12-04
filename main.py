@@ -635,7 +635,11 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not DOCS_DIR.is_dir():
         log(f"AVISO: no encuentro la carpeta de la web en {DOCS_DIR}")
-    host = os.environ.get("RAE_BIND", "0.0.0.0")
+    # Escuchar solo en loopback: el gateway de PocketHost (TLS + token) es la
+    # única puerta a la LAN. Con 0.0.0.0 el servidor quedaría expuesto en la
+    # red Wi-Fi sin token (bypass del gateway). RAE_BIND permite cambiarlo
+    # solo si alguien reutiliza este main.py fuera de PocketHost.
+    host = os.environ.get("RAE_BIND", "127.0.0.1")
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     log(f"rae-web (PocketHost, stdlib) en http://{host}:{port} · datos: {DATA_DIR}")

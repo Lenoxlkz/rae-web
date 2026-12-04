@@ -1,5 +1,5 @@
 /* rae-web service worker: cache-first para modo offline (PWA Android). */
-const CACHE = 'rae-web-v5';
+const CACHE = 'rae-web-v6';
 const ASSETS = [
   './',
   './index.html',
