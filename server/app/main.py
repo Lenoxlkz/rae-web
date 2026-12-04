@@ -25,6 +25,7 @@ import hashlib
 import os
 import queue
 import secrets
+import subprocess
 import threading
 import time
 import uuid
@@ -63,6 +64,77 @@ CHROME_ARGS = [
     "--mute-audio",
     "--js-flags=--max-old-space-size=256",
 ]
+
+# ---------------------------------------------------------------------------
+# Gestor perezoso de Obscura (plan free de Render: 512 MB compartidos)
+#
+# Antes start.sh arrancaba Obscura SIEMPRE; con el motor interactivo, Obscura
+# (~65-150 MB) + Chrome real (~350 MB) superaban los 512 MB y el contenedor
+# moría con OOM (instance restarted) a mitad de sesión. Ahora Obscura se
+# arranca bajo demanda y se APAGA mientras hay un navegador pesado vivo.
+# ---------------------------------------------------------------------------
+
+class _ObscuraManager:
+    """Arranca/para Obscura según demanda, thread-safe."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._ws = os.environ.get("RAE_OBSCURA_WS", "ws://127.0.0.1:9333/devtools/browser")
+        # puerto derivado de la URL del WS: si algo ya escucha ahí (p. ej.
+        # un obscura arrancado a mano en desarrollo), no se duplica.
+        try:
+            from urllib.parse import urlparse
+            self._port = urlparse(self._ws).port or 9333
+        except Exception:
+            self._port = 9333
+
+    def _running(self) -> bool:
+        import urllib.request
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{self._port}/json/version", timeout=2)
+            return True
+        except Exception:
+            return False
+
+    def ensure(self) -> bool:
+        """Garantiza que Obscura responde; devuelve False si no se puede."""
+        with self._lock:
+            if self._running():
+                return True
+            try:
+                self._proc = subprocess.Popen(
+                    ["obscura", "serve", "--port", str(self._port),
+                     "--allow-private-network"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                return False  # binario no instalado (p. ej. dev local)
+            for _ in range(30):
+                if self._running():
+                    return True
+                time.sleep(0.5)
+            return False
+
+    def stop(self) -> None:
+        """Apaga Obscura para liberar memoria (sesión interactiva activa)."""
+        with self._lock:
+            if self._proc:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except Exception:
+                    self._proc.kill()
+                self._proc = None
+
+    @property
+    def ws(self) -> str:
+        return self._ws
+
+
+OBSCURA = _ObscuraManager()
+# candado: solo UN navegador pesado (Chrome/interactivo) a la vez en el plan
+# free; las capturas auto usan Obscura (ligero) y no necesitan este candado.
+HEAVY_LOCK = threading.Lock()
 
 app = FastAPI(title="rae-web capture server", version="1.0.0")
 app.add_middleware(
@@ -314,51 +386,63 @@ def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
     live = _LiveCalls(session, max_calls)
     pending: dict[str, dict[str, Any]] = {}
     ctx = None
+    heavy = False   # ¿esta captura usa un navegador pesado (Chrome)?
 
-    with sync_playwright() as p:
-        if launch == "cdp":
-            browser = p.chromium.connect_over_cdp(OBSCURA_WS, timeout=15000)
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-        elif launch == "profile":
-            # Chrome con las cookies del usuario (challenge pasado antes)
-            ctx, context = _new_chrome_page(p, session.url)
-        else:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-        try:
-            page = context.pages[0] if ctx else context.new_page()
+    if launch == "cdp" and not OBSCURA.ensure():
+        raise RuntimeError("obscura no disponible")
 
-            def on_request(req):
-                call = _record_call(live, req)
-                if call:
-                    # clave por identidad del Request: la URL colisiona con
-                    # redirecciones (307->misma URL) y navegaciones repetidas
-                    pending[id(req)] = call
-
-            def on_response(resp):
-                _fill_response(pending.pop(id(resp.request), None), resp)
-
-            page.on("request", on_request)
-            page.on("response", on_response)
-
+    # liberar memoria del plan free: sin Obscura mientras viva un Chrome
+    if launch in ("profile",):
+        heavy = True
+        OBSCURA.stop()
+        HEAVY_LOCK.acquire()
+    try:
+        with sync_playwright() as p:
+            if launch == "cdp":
+                browser = p.chromium.connect_over_cdp(OBSCURA.ws, timeout=15000)
+                context = browser.contexts[0] if browser.contexts else browser.new_context()
+            elif launch == "profile":
+                # Chrome con las cookies del usuario (challenge pasado antes)
+                ctx, context = _new_chrome_page(p, session.url)
+            else:
+                browser = p.chromium.launch(headless=True)
+                context = browser.new_context()
             try:
-                page.goto(session.url, wait_until="load", timeout=45000)
-            except Exception:
-                pass  # timeout de navegación: conservamos lo capturado hasta ahora
-            page.wait_for_timeout(wait_ms)
-            try:
-                page.content()
-            except Exception:
-                pass
-        finally:
-            try:
-                if ctx:
-                    ctx.close()
-                else:
-                    browser.close()
-            except Exception:
-                pass
+                page = context.pages[0] if ctx else context.new_page()
 
+                def on_request(req):
+                    call = _record_call(live, req)
+                    if call:
+                        # clave por identidad del Request: la URL colisiona con
+                        # redirecciones (307->misma URL) y navegaciones repetidas
+                        pending[id(req)] = call
+
+                def on_response(resp):
+                    _fill_response(pending.pop(id(resp.request), None), resp)
+
+                page.on("request", on_request)
+                page.on("response", on_response)
+
+                try:
+                    page.goto(session.url, wait_until="load", timeout=45000)
+                except Exception:
+                    pass  # timeout de navegación: conservamos lo capturado hasta ahora
+                page.wait_for_timeout(wait_ms)
+                try:
+                    page.content()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    if ctx:
+                        ctx.close()
+                    else:
+                        browser.close()
+                except Exception:
+                    pass
+    finally:
+        if heavy:
+            HEAVY_LOCK.release()
     _detect_block(session)
     if session.status != "error":
         session.status = "done"
@@ -458,6 +542,10 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
         except Exception:
             pass
 
+    # plan free (512 MB): solo UN Chrome interactivo a la vez, y sin Obscura
+    # consumiendo memoria mientras el usuario pasa el challenge.
+    HEAVY_LOCK.acquire()
+    OBSCURA.stop()
     try:
         with sync_playwright() as p:
             ctx, page = _new_chrome_page(p, session.url)
@@ -538,6 +626,7 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
                 ctx.close()
         except Exception:
             pass
+        HEAVY_LOCK.release()
 
     _detect_block(session)
     if session.status not in ("error", "done"):
