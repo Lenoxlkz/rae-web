@@ -5,8 +5,18 @@
  * una función por endpoint, ejemplo ejecutable, README.
  *
  * Cada generador recibe un Project y devuelve archivos {name, language, content}.
+ *
+ * Contrato común de los clientes generados (preparados para producción):
+ *  - Parámetros: los valores observados (query, segmentos variables de ruta y
+ *    cuerpo plano) son valores POR DEFECTO de cada función en Python/JS/TS;
+ *    se sobrescriben al llamar. Los demás lenguajes replican la llamada literal.
+ *  - Respuestas sin cuerpo (204/205/304) se resuelven a None/null/undefined
+ *    sin intentar leer el cuerpo.
+ *  - Content-Type: application/json garantizado cuando el cuerpo es JSON.
+ *  - Errores HTTP con estado, ruta afectada y cuerpo de la respuesta del servidor.
+ *  - Nombres de función únicos (sufijo _2, _3… si colisionan).
  */
-import { HttpCall, s, safeName } from './model.js';
+import { s, safeName } from './model.js';
 
 /* ------------------------------------------------------------------ */
 /* Utilidades compartidas                                             */
@@ -16,6 +26,19 @@ import { HttpCall, s, safeName } from './model.js';
 const VOLATILE_HEADERS = new Set(['cookie', 'set-cookie', 'content-length', 'host',
   'connection', 'accept-encoding', ':authority', ':method', ':path', ':scheme']);
 
+/** Palabras reservadas en alguno de los lenguajes generados. */
+const RESERVED_WORDS = new Set(['delete', 'export', 'import', 'function', 'class',
+  'return', 'if', 'else', 'new', 'var', 'let', 'const', 'default', 'typeof', 'void',
+  'in', 'of', 'for', 'while', 'switch', 'case', 'break', 'continue', 'throw', 'try',
+  'catch', 'finally', 'do', 'with', 'this', 'super', 'extends', 'implements',
+  'interface', 'enum', 'public', 'private', 'protected', 'static', 'package',
+  'yield', 'await', 'async', 'true', 'false', 'null', 'undefined', 'def', 'lambda',
+  'pass', 'none', 'not', 'and', 'or', 'is', 'global', 'nonlocal', 'assert', 'del',
+  'elif', 'except', 'raise', 'end', 'require', 'select', 'from', 'where', 'eval',
+  'arguments', 'debugger', 'instanceof', 'namespace', 'use', 'echo', 'empty',
+  'isset', 'unset', 'list', 'array', 'print', 'include', 'request', 'json',
+  'requests', 'quote', 'urlencode', 'payload', 'min', 'max']);
+
 function stableHeaders(call) {
   const out = {};
   for (const [k, v] of Object.entries(call.headers || {})) {
@@ -24,16 +47,63 @@ function stableHeaders(call) {
   return out;
 }
 
-/** Nombre de función para un endpoint curado. */
-function fnName(call, lang) {
-  const base = call.endpointName || call.defaultEndpointName;
-  const id = safeName(base);
-  return id;
+/** Headers estables + Content-Type garantizado cuando el cuerpo es JSON. */
+function headersWithBodyType(call) {
+  const hs = { ...stableHeaders(call) };
+  const body = call.requestBody;
+  const isJson = body && (call.requestBodyType === 'json' || tryParseJson(body) !== null);
+  const hasCt = Object.keys(hs).some(k => k.toLowerCase() === 'content-type');
+  if (isJson && !hasCt) hs['Content-Type'] = 'application/json';
+  return hs;
 }
 
-/** Llamada de ejemplo para el main(): prefiere la primera con respuesta JSON. */
+/** Nombre base de función para un endpoint curado. */
+function fnName(call) {
+  let id = safeName(call.endpointName || call.defaultEndpointName);
+  id = id.replace(/_\d+$/, ''); // get_users_42 → get_users (el 42 pasa a ser parámetro)
+  if (RESERVED_WORDS.has(id.toLowerCase())) id = 'fn_' + id;
+  return id || 'call';
+}
+
+/** Nombres de función únicos para toda la lista (sufijo _2, _3… si colisionan). */
+function fnNames(calls) {
+  const used = new Set();
+  const map = new Map();
+  for (const c of calls) {
+    const base = fnName(c);
+    let name = base;
+    let n = 2;
+    while (used.has(name)) name = `${base}_${n++}`;
+    used.add(name);
+    map.set(c.id, name);
+  }
+  return map;
+}
+
+/** Nombres de argumento únicos y seguros para un conjunto de claves. */
+function argMapper(keys) {
+  const used = new Set();
+  const map = new Map();
+  for (const k of keys) {
+    let a = safeName(k);
+    if (RESERVED_WORDS.has(a.toLowerCase())) a = 'arg_' + a;
+    let base = a;
+    let n = 2;
+    while (used.has(a)) a = `${base}_${n++}`;
+    used.add(a);
+    map.set(k, a);
+  }
+  return map;
+}
+
+/** camelCase / PascalCase a partir de snake_case. */
+function camel(t) { return s(t).replace(/_+(.)/g, (_, c) => c.toUpperCase()); }
+function pascal(t) { const c = camel(t); return c.charAt(0).toUpperCase() + c.slice(1); }
+
+/** Llamada de ejemplo para el main(): prefiere un GET con respuesta JSON. */
 function demoCall(calls) {
-  return calls.find(c => (c.mimeType || '').includes('json')) || calls[0];
+  return calls.find(c => c.method === 'GET' && (c.mimeType || '').includes('json')) ||
+    calls.find(c => (c.mimeType || '').includes('json')) || calls[0];
 }
 
 /** Camino (path) de la URL. */
@@ -46,14 +116,27 @@ function urlHost(call) {
   try { return new URL(call.url).origin; } catch { return ''; }
 }
 
-/** Divide el query en estáticos vs "parámetros" (se exponen como argumento). */
-function splitQuery(call) {
-  const statics = {};
-  const params = {};
-  const q = call.query || {};
-  const keys = Object.keys(q);
-  for (const k of keys) (k in params ? params : statics)[k] = q[k];
-  return { statics, params: q };
+/** Singular simple para nombrar parámetros de ruta (users → user). */
+function singular(word) {
+  if (word.length > 3 && /s$/.test(word) && !/(ss|us|is)$/.test(word)) return word.slice(0, -1);
+  return word;
+}
+
+/** Segmentos de ruta variables (numéricos o UUID) expuestos como parámetros. */
+function pathParams(call) {
+  try {
+    const segs = new URL(call.url).pathname.split('/');
+    const out = [];
+    for (let i = 1; i < segs.length; i++) {
+      const seg = decodeURIComponent(segs[i]);
+      const isId = /^\d+$/.test(seg) ||
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg);
+      if (isId && segs[i - 1]) {
+        out.push({ name: safeName(singular(segs[i - 1]) + '_id'), value: seg, idx: i });
+      }
+    }
+    return out;
+  } catch { return []; }
 }
 
 /** Headers esenciales (auth) para documentar. */
@@ -68,99 +151,25 @@ function authSummary(call) {
   return found;
 }
 
-/** JSON pretty o literal. */
-function jsonPretty(v) {
-  try { return JSON.stringify(v, null, 2); } catch { return String(v); }
-}
-
-/** Escapa ${ en template strings de otros lenguajes. */
-function escDollar(t) { return s(t).replace(/\$\{/g, '\\${'); }
-
-function escBs(t) { return s(t).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }
-
-/** Detecta tipos JSON para Python (body como dict si es JSON). */
+/** Detecta tipos JSON (body como dict si es JSON). */
 function tryParseJson(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
   try { return JSON.parse(text); } catch { return null; }
 }
 
-/** Genera la lista de archivos común: client + README + openapi + project.json */
-function baseFiles(project, clientFile, readme) {
-  return { clientFile, readme };
+function escBs(t) { return s(t).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }
+
+/** Query string literal (para lenguajes que replican la llamada tal cual). */
+function qsLiteral(call) {
+  const q = call.query || {};
+  const keys = Object.keys(q);
+  if (!keys.length) return '';
+  return '?' + keys.map(k => `${encodeURIComponent(k)}=${encodeURIComponent(s(q[k]))}`).join('&');
 }
 
-/* ------------------------------------------------------------------ */
-/* Generador Python                                                    */
-/* ------------------------------------------------------------------ */
-
-export function genPython(project) {
-  const calls = project.selectedCalls;
-  const lines = [];
-  lines.push('"""Cliente API generado con rae-web (modo manual).');
-  lines.push(` * Proyecto: ${project.name}`);
-  lines.push(` * Base: ${project.baseUrl || project.guessBaseUrl() || 'desconocida'}`);
-  lines.push(` * Endpoints: ${calls.length}`);
-  lines.push(' *');
-  lines.push(' * Las credenciales detectadas en el tráfico van incrustadas para que');
-  lines.push(' * el script funcione con cero configuración (convención rae).');
-  lines.push(' * Si expiran, vuelve a capturar el tráfico y regenera.');
-  lines.push('"""');
-  lines.push('');
-  lines.push('import json');
-  lines.push('import requests');
-  lines.push('');
-  lines.push('BASE_URL = ' + pyStr(urlHost(calls[0]) || 'https://example.com'));
-  lines.push('');
-  lines.push('SESSION = requests.Session()');
-  // cookies de la primera llamada con cookies
-  const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
-  if (withCookies) {
-    lines.push('SESSION.cookies.update({');
-    for (const [k, v] of Object.entries(withCookies.cookies)) lines.push(`    ${pyStr(k)}: ${pyStr(v)},`);
-    lines.push('})');
-    lines.push('');
-  }
-  for (const c of calls) {
-    const fn = fnName(c);
-    lines.push(`def ${fn}():`);
-    lines.push(`    """${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}."""`);
-    lines.push('    url = BASE_URL + ' + pyStr(urlPath(c) + qsLiteral(c)));
-    const hs = stableHeaders(c);
-    if (Object.keys(hs).length) {
-      lines.push('    headers = {');
-      for (const [k, v] of Object.entries(hs)) lines.push(`        ${pyStr(k)}: ${pyStr(v)},`);
-      lines.push('    }');
-    } else {
-      lines.push('    headers = {}');
-    }
-    const body = c.requestBody;
-    if (body) {
-      const j = tryParseJson(body);
-      if (j !== null) {
-        lines.push('    payload = ' + pyDict(j));
-        lines.push('    resp = SESSION.request(' + `${pyStr(c.method)}, url, headers=headers, json=payload, timeout=30)`);
-      } else {
-        lines.push('    payload = ' + pyStr(body));
-        lines.push('    resp = SESSION.request(' + `${pyStr(c.method)}, url, headers=headers, data=payload, timeout=30)`);
-      }
-    } else {
-      lines.push('    resp = SESSION.request(' + `${pyStr(c.method)}, url, headers=headers, timeout=30)`);
-    }
-    lines.push('    resp.raise_for_status()');
-    lines.push('    try:');
-    lines.push('        return resp.json()');
-    lines.push('    except ValueError:');
-    lines.push('        return resp.text');
-    lines.push('');
-  }
-  lines.push('if __name__ == "__main__":');
-  const demo = demoCall(calls);
-  if (demo) {
-    lines.push(`    data = ${fnName(demo)}()`);
-    lines.push('    print(json.dumps(data, ensure_ascii=False, indent=2)[:2000])');
-  }
-  lines.push('');
-  return [{ name: 'api_client.py', language: 'python', content: lines.join('\n') }];
+/** ¿La llamada observó una respuesta sin cuerpo? */
+function isNoBodyStatus(call) {
+  return [204, 205, 304].includes(Number(call.status));
 }
 
 function pyStr(t) { return JSON.stringify(s(t)); }
@@ -177,11 +186,151 @@ function pyDict(v) {
   return pyStr(v);
 }
 
-function qsLiteral(call) {
-  const q = call.query || {};
-  const keys = Object.keys(q);
-  if (!keys.length) return '';
-  return '?' + keys.map(k => `${encodeURIComponent(k)}=${encodeURIComponent(s(q[k]))}`).join('&');
+/** Cuerpo JSON "plano" (solo valores primitivos) y con pocas claves → parámetros. */
+function isFlatJson(v, maxKeys = 6) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) &&
+    Object.keys(v).length <= maxKeys &&
+    Object.values(v).every(x => x === null || ['string', 'number', 'boolean'].includes(typeof x));
+}
+
+/** Resumen de parámetros de una llamada para el README. */
+function paramSummary(call) {
+  const parts = [];
+  const qk = Object.keys(call.query || {});
+  if (qk.length) parts.push(`query: ${qk.join(', ')}`);
+  const pp = pathParams(call);
+  if (pp.length) parts.push(`ruta: ${pp.map(p => p.name).join(', ')}`);
+  if (call.requestBody) {
+    parts.push(tryParseJson(call.requestBody) !== null ? 'cuerpo JSON' : 'cuerpo');
+  }
+  return parts.length ? parts.join(' · ') : '—';
+}
+
+/* ------------------------------------------------------------------ */
+/* Generador Python                                                    */
+/* ------------------------------------------------------------------ */
+
+export function genPython(project) {
+  const calls = project.selectedCalls;
+  const names = fnNames(calls);
+  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
+  const L = [];
+  L.push('"""Cliente API generado con rae-web (modo manual).');
+  L.push(` * Proyecto: ${project.name}`);
+  L.push(` * Base: ${project.baseUrl || project.guessBaseUrl() || host}`);
+  L.push(` * Endpoints: ${calls.length}`);
+  L.push(' *');
+  L.push(' * Cada función replica una llamada observada en el tráfico. Los valores');
+  L.push(' * observados van como valores por defecto: pasa los tuyos al llamar.');
+  L.push(' * Las respuestas sin cuerpo (204/205/304) devuelven None.');
+  L.push('"""');
+  L.push('');
+  L.push('import json');
+  L.push('from typing import Any, Optional');
+  L.push('from urllib.parse import quote, urlencode');
+  L.push('');
+  L.push('import requests');
+  L.push('');
+  L.push('BASE_URL = ' + pyStr(host || 'https://example.com'));
+  L.push('');
+  L.push('SESSION = requests.Session()');
+  if (withCookies) {
+    L.push('SESSION.cookies.update({');
+    for (const [k, v] of Object.entries(withCookies.cookies)) L.push(`    ${pyStr(k)}: ${pyStr(v)},`);
+    L.push('})');
+  }
+  L.push('');
+  for (const c of calls) {
+    const fn = names.get(c.id);
+    const pp = pathParams(c);
+    const qk = Object.keys(c.query || {});
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    // argumentos: ruta (posicionales) + query/cuerpo (keyword-only)
+    const args = pp.map(p => `${p.name}: str = ${pyStr(p.value)}`);
+    const kw = [];
+    if (qk.length) {
+      const am = argMapper(qk);
+      for (const k of qk) kw.push(`${am.get(k)}: str = ${pyStr(c.query[k])}`);
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      const am = argMapper(bk);
+      for (const k of bk) kw.push(`${am.get(k)}: Any = ${pyDict(flatBody[k])}`);
+    } else if (bodyJson !== null) {
+      kw.push('payload: Optional[dict] = None');
+    } else if (c.requestBody) {
+      kw.push(`body: str = ${pyStr(c.requestBody)}`);
+    }
+    if (kw.length) args.push('*');
+    L.push(`def ${fn}(${[...args, ...kw].join(', ')}) -> Any:`);
+    L.push(`    """${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}.`);
+    if (pp.length) {
+      L.push('');
+      for (const p of pp) L.push(`    ${p.name}: segmento de ruta (observado: ${p.value}).`);
+    }
+    L.push('    """');
+    // URL: los segmentos variables van con quote(); la query con urlencode()
+    const ppTemplate = pp.length
+      ? urlPath(c).split('/').map((seg, i) => {
+          const prm = pp.find(p => p.idx === i);
+          return prm ? `{quote(${prm.name}, safe='')}` : seg;
+        }).join('/')
+      : null;
+    if (ppTemplate) L.push(`    path = f"${ppTemplate}"`);
+    if (qk.length) {
+      const am = argMapper(qk);
+      L.push(`    query = urlencode({${qk.map(k => `${pyStr(k)}: ${am.get(k)}`).join(', ')}})`);
+      if (ppTemplate) L.push('    url = f"{BASE_URL}{path}?{query}"');
+      else L.push(`    url = f"{BASE_URL}${urlPath(c)}?{query}"`);
+    } else if (ppTemplate) {
+      L.push('    url = f"{BASE_URL}{path}"');
+    } else {
+      L.push(`    url = f"{BASE_URL}${urlPath(c)}"`);
+    }
+    const hs = headersWithBodyType(c);
+    if (Object.keys(hs).length) {
+      L.push('    headers = {');
+      for (const [k, v] of Object.entries(hs)) L.push(`        ${pyStr(k)}: ${pyStr(s(v))},`);
+      L.push('    }');
+    } else {
+      L.push('    headers = {}');
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      const am = argMapper(bk);
+      L.push(`    payload = {${bk.map(k => `${pyStr(k)}: ${am.get(k)}`).join(', ')}}`);
+      L.push(`    resp = SESSION.request(${pyStr(c.method)}, url, headers=headers, json=payload, timeout=30)`);
+    } else if (bodyJson !== null) {
+      L.push('    if payload is None:');
+      L.push('        payload = ' + pyDict(bodyJson));
+      L.push(`    resp = SESSION.request(${pyStr(c.method)}, url, headers=headers, json=payload, timeout=30)`);
+    } else if (c.requestBody) {
+      L.push(`    resp = SESSION.request(${pyStr(c.method)}, url, headers=headers, data=body, timeout=30)`);
+    } else {
+      L.push(`    resp = SESSION.request(${pyStr(c.method)}, url, headers=headers, timeout=30)`);
+    }
+    L.push('    if resp.status_code >= 400:');
+    L.push('        raise RuntimeError(f"HTTP {resp.status_code} en {url}: {resp.text[:300]}")');
+    L.push('    if resp.status_code == 204 or not resp.content:');
+    L.push('        return None');
+    L.push('    try:');
+    L.push('        return resp.json()');
+    L.push('    except ValueError:');
+    L.push('        return resp.text');
+    L.push('');
+  }
+  L.push('if __name__ == "__main__":');
+  const demo = demoCall(calls);
+  if (demo) {
+    L.push(`    data = ${names.get(demo.id)}()`);
+    L.push('    print(json.dumps(data, ensure_ascii=False, indent=2)[:2000])');
+  } else {
+    L.push('    print("Sin endpoints seleccionados.")');
+  }
+  L.push('');
+  return [{ name: 'api_client.py', language: 'python', content: L.join('\n') }];
 }
 
 /* ------------------------------------------------------------------ */
@@ -190,65 +339,107 @@ function qsLiteral(call) {
 
 export function genJavaScript(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
+  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
   const L = [];
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
   L.push(`// Endpoints: ${calls.length}`);
+  L.push('//');
+  L.push('// Cada función replica una llamada observada en el tráfico. Los valores');
+  L.push('// observados van como valores por defecto: pasa los tuyos al llamar.');
+  L.push('// Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
+  L.push('// HTTP incluyen estado, ruta y el cuerpo de la respuesta del servidor.');
   L.push('');
-  L.push(`const BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
-  const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
+  L.push(`const BASE_URL = ${JSON.stringify(host || 'https://example.com')};`);
   if (withCookies) {
     L.push(`const COOKIE = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
   }
   L.push('');
+  // helper central
+  L.push('async function request(path, init = {}) {');
+  L.push('  const resp = await fetch(BASE_URL + path, {');
+  L.push('    ...init,');
+  L.push('    headers: {');
+  if (withCookies) L.push('      ...(COOKIE ? { Cookie: COOKIE } : {}),');
+  L.push('      ...(init.headers || {}),');
+  L.push('    },');
+  L.push('  });');
+  L.push('  if (!resp.ok) {');
+  L.push('    let detail = "";');
+  L.push('    try { detail = await resp.text(); } catch {}');
+  L.push('    throw new Error(`HTTP ${resp.status} en ${path}: ${detail.slice(0, 300)}`);');
+  L.push('  }');
+  L.push('  if (resp.status === 204 || resp.headers.get("content-length") === "0") return null;');
+  L.push('  const ct = resp.headers.get("content-type") || "";');
+  L.push('  return ct.includes("json") ? await resp.json() : await resp.text();');
+  L.push('}');
+  L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
-    L.push(`async function ${fn}() {`);
-    L.push(`  // ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
-    const hs = stableHeaders(c);
-    if (Object.keys(hs).length || withCookies) {
-      L.push('  const headers = {');
-      for (const [k, v] of Object.entries(hs)) L.push(`    ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
-      if (withCookies) L.push('    ...(COOKIE ? { Cookie: COOKIE } : {}),');
-      L.push('  };');
-    } else {
-      L.push('  const headers = {};');
+    const fn = camel(names.get(c.id));
+    const pp = pathParams(c);
+    const qk = Object.keys(c.query || {});
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    // un solo namespace de argumentos para query + ruta + cuerpo plano
+    const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
+    const am = argMapper(allKeys);
+    const ca = k => camel(am.get(k));
+    // los valores del cuerpo conservan su tipo observado (qty = 2, no "2")
+    const defaults = allKeys.map(k => {
+      const isBodyKey = flatBody && k in flatBody;
+      const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
+      return `${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`;
+    });
+    if (!flatBody && bodyJson !== null) {
+      defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
     }
-    const body = c.requestBody;
-    if (body) {
-      const j = tryParseJson(body);
-      if (j !== null) {
-        L.push('  const payload = ' + JSON.stringify(j, null, 2).replace(/\n/g, '\n  ') + ';');
-        L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-        L.push(`    method: ${JSON.stringify(c.method)},`);
-        L.push('    headers,');
-        L.push('    body: JSON.stringify(payload),');
-        L.push('  });');
-      } else {
-        L.push(`  const body = ${JSON.stringify(body)};`);
-        L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-        L.push(`    method: ${JSON.stringify(c.method)},`);
-        L.push('    headers,');
-        L.push('    body,');
-        L.push('  });');
-      }
-    } else {
-      L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-      L.push(`    method: ${JSON.stringify(c.method)},`);
-      L.push('    headers,');
-      L.push('  });');
+    L.push(`// ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
+    L.push(`export async function ${fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
+    if (qk.length) {
+      L.push(`  const qs = new URLSearchParams({ ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} }).toString();`);
     }
-    L.push('  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);');
-    L.push('  const ct = resp.headers.get("content-type") || "";');
-    L.push('  return ct.includes("json") ? resp.json() : resp.text();');
+    const ppTemplate = pp.length
+      ? urlPath(c).split('/').map((seg, i) => {
+          const prm = pp.find(p => p.idx === i);
+          return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
+        }).join('/')
+      : null;
+    if (ppTemplate && qk.length) {
+      L.push(`  const path = \`${ppTemplate}\`;`);
+      L.push('  return request(`${path}?${qs}`, {');
+    } else if (qk.length) {
+      L.push(`  return request(\`${urlPath(c)}?\${qs}\`, {`);
+    } else if (ppTemplate) {
+      L.push(`  return request(\`${ppTemplate}\`, {`);
+    } else {
+      L.push(`  return request(${JSON.stringify(urlPath(c))}, {`);
+    }
+    L.push(`    method: ${JSON.stringify(c.method)},`);
+    const hs = headersWithBodyType(c);
+    if (Object.keys(hs).length) {
+      L.push('    headers: {');
+      for (const [k, v] of Object.entries(hs)) L.push(`      ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
+      L.push('    },');
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      L.push(`    body: JSON.stringify({ ${bk.map(k => `${JSON.stringify(k)}: ${ca(k)}`).join(', ')} }),`);
+    } else if (bodyJson !== null) {
+      L.push('    body: JSON.stringify(payload),');
+    } else if (c.requestBody) {
+      L.push(`    body: ${JSON.stringify(c.requestBody)},`);
+    }
+    L.push('  });');
     L.push('}');
     L.push('');
   }
-  L.push('// Ejemplo de uso');
+  L.push('// Ejemplo de uso (los tests de rae-web ejecutan este bloque contra la API real)');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`${fnName(demo)}()`);
-    L.push('  .then((d) => console.log(JSON.stringify(d, null, 2).slice(0, 2000)))');
+    L.push(`${camel(names.get(demo.id))}()`);
+    L.push('  .then((d) => console.log(d === null ? "null" : JSON.stringify(d, null, 2).slice(0, 2000)))');
     L.push('  .catch((e) => console.error("Fallo:", e.message));');
   }
   L.push('');
@@ -259,67 +450,193 @@ export function genJavaScript(project) {
 /* Generador TypeScript                                                */
 /* ------------------------------------------------------------------ */
 
+/** Tipo TS para un valor JSON observado. */
+function tsType(v, depth = 0) {
+  if (v === null) return 'null';
+  if (typeof v === 'string') return 'string';
+  if (typeof v === 'number') return Number.isInteger(v) ? 'number' : 'number';
+  if (typeof v === 'boolean') return 'boolean';
+  if (Array.isArray(v)) {
+    if (!v.length) return 'unknown[]';
+    const inner = tsType(v[0], depth + 1);
+    const same = v.every(x => tsType(x, depth + 1) === inner);
+    return same ? `${inner}[]` : `(${Array.from(new Set(v.map(x => tsType(x, depth + 1)))).join(' | ')})[]`;
+  }
+  if (typeof v === 'object') {
+    if (depth > 6) return 'unknown';
+    const entries = Object.entries(v).map(([k, val]) =>
+      `${JSON.stringify(k)}: ${tsType(val, depth + 1)}`);
+    return entries.length ? `{\n    ${entries.join(';\n    ')};\n  }` : 'Record<string, never>';
+  }
+  return 'unknown';
+}
+
+/** Nombre de tipo por endpoint: GetV1ProductsResponse. */
+function tsTypeName(call, names) {
+  const fn = names.get(call.id);
+  return pascal(fn) + 'Response';
+}
+
 export function genTypeScript(project) {
   const calls = project.selectedCalls;
-  const js = genJavaScript(project)[0].content
-    .replace(/^\/\/.*$/gm, m => m)
-    .replace('async function', 'export async function');
+  const names = fnNames(calls);
+  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
   const L = [];
-  L.push('/** Cliente API generado con rae-web (modo manual). */');
-  L.push(`// Proyecto: ${project.name}`);
+  L.push('/**');
+  L.push(' * Cliente API generado con rae-web (modo manual).');
+  L.push(` * Proyecto: ${project.name}`);
+  L.push(` * Endpoints: ${calls.length}`);
+  L.push(' *');
+  L.push(' * Cada función replica una llamada observada en el tráfico. Los valores');
+  L.push(' * observados van como valores por defecto: pasa los tuyos al llamar.');
+  L.push(' * Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
+  L.push(' * HTTP (ApiError) incluyen estado, ruta y cuerpo de la respuesta.');
+  L.push(' */');
   L.push('');
-  L.push(`export const BASE_URL: string = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
+  L.push(`export const BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
+  if (withCookies) {
+    L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
+  }
   L.push('');
-  L.push('export interface ApiResponse<T = unknown> {');
-  L.push('  [key: string]: unknown;');
+  // tipos
+  L.push('/** Error HTTP: incluye estado, ruta y el cuerpo de la respuesta. */');
+  L.push('export class ApiError extends Error {');
+  L.push('  constructor(');
+  L.push('    public readonly status: number,');
+  L.push('    public readonly path: string,');
+  L.push('    public readonly body: string,');
+  L.push('  ) {');
+  L.push('    super(`HTTP ${status} en ${path}${body ? `: ${body.slice(0, 300)}` : ""}`);');
+  L.push('    this.name = "ApiError";');
+  L.push('  }');
   L.push('}');
   L.push('');
-  // funciones tipadas
-  for (const c of calls) {
-    const fn = fnName(c);
-    L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'} */`);
-    L.push(`export async function ${fn}(): Promise<ApiResponse> {`);
-    const hs = stableHeaders(c);
-    L.push('  const headers: Record<string, string> = {');
-    for (const [k, v] of Object.entries(hs)) L.push(`    ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
-    L.push('  };');
-    const body = c.requestBody;
-    if (body) {
-      const j = tryParseJson(body);
-      if (j !== null) {
-        L.push('  const payload = ' + JSON.stringify(j).replace(/,/g, ', ') + ' as const;');
-        L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-        L.push(`    method: ${JSON.stringify(c.method)},`);
-        L.push('    headers,');
-        L.push('    body: JSON.stringify(payload),');
-        L.push('  });');
-      } else {
-        L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-        L.push(`    method: ${JSON.stringify(c.method)},`);
-        L.push('    headers,');
-        L.push(`    body: ${JSON.stringify(body)},`);
-        L.push('  });');
-      }
-    } else {
-      L.push(`  const resp = await fetch(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}, {`);
-      L.push(`    method: ${JSON.stringify(c.method)},`);
-      L.push('    headers,');
-      L.push('  });');
+  // helper central
+  L.push('/** Petición central: lanza ApiError, devuelve null en 204/205/304, parsea JSON. */');
+  L.push('async function request<T>(path: string, init: RequestInit = {}): Promise<T> {');
+  L.push('  const resp = await fetch(BASE_URL + path, {');
+  L.push('    ...init,');
+  L.push('    headers: {');
+  if (withCookies) L.push('      ...(COOKIE ? { Cookie: COOKIE } : {}),');
+  L.push('      ...(init.headers as Record<string, string> | undefined),');
+  L.push('    },');
+  L.push('  });');
+  L.push('  if (!resp.ok) {');
+  L.push('    let detail = "";');
+  L.push('    try { detail = await resp.text(); } catch { /* cuerpo ilegible */ }');
+  L.push('    throw new ApiError(resp.status, path, detail);');
+  L.push('  }');
+  L.push('  if (resp.status === 204 || resp.status === 205 || resp.status === 304) return null as T;');
+  L.push('  if (resp.headers.get("content-length") === "0") return null as T;');
+  L.push('  const ct = resp.headers.get("content-type") ?? "";');
+  L.push('  return (ct.includes("json") ? await resp.json() : await resp.text()) as T;');
+  L.push('}');
+  L.push('');
+  // tipos por endpoint inferidos de la respuesta observada
+  const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
+  const typedCalls = calls.filter(hasJsonResp);
+  if (typedCalls.length) {
+    L.push('/* Tipos inferidos de las respuestas observadas en el tráfico capturado. */');
+    for (const c of typedCalls) {
+      const parsed = tryParseJson(c.responseBody);
+      L.push(`/** Respuesta observada de ${c.method} ${urlPath(c)}. */`);
+      L.push(`export interface ${tsTypeName(c, names)} ${tsType(parsed !== null ? parsed : {})};`);
+      L.push('');
     }
-    L.push('  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);');
-    L.push('  const ct = resp.headers.get("content-type") || "";');
-    L.push('  return (ct.includes("json") ? resp.json() : resp.text()) as ApiResponse;');
+  }
+  // funciones
+  for (const c of calls) {
+    const fn = camel(names.get(c.id));
+    const pp = pathParams(c);
+    const qk = Object.keys(c.query || {});
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const retType = hasJsonResp(c) ? tsTypeName(c, names) : (isNoBodyStatus(c) ? 'null' : 'string');
+    const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
+    const am = argMapper(allKeys);
+    const ca = k => camel(am.get(k));
+    // destructuring con defaults y anotación completa: { limit = "5" }: { limit?: string } = {}
+    // (los valores del cuerpo conservan su tipo observado: qty = 2, no "2")
+    const defaults = [];
+    const annots = [];
+    for (const k of allKeys) {
+      const isBodyKey = flatBody && k in flatBody;
+      const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
+      defaults.push(`${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`);
+      annots.push(`${ca(k)}?: ${isBodyKey ? (raw === null ? 'null' : typeof raw) : 'string'}`);
+    }
+    if (!flatBody && bodyJson !== null) {
+      // cuerpo JSON no plano: payload como objeto sobrescribible con el valor observado
+      defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
+      annots.push('payload?: Record<string, unknown>');
+    }
+    L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
+    const sigStr = defaults.length ? `{ ${defaults.join(', ')} }: { ${annots.join('; ')} } = {}` : '';
+    L.push(`export async function ${fn}(${sigStr}): Promise<${retType === 'null' ? 'null' : retType}> {`);
+    if (qk.length) {
+      L.push(`  const qs = new URLSearchParams({ ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} }).toString();`);
+    }
+    const ppTemplate = pp.length
+      ? urlPath(c).split('/').map((seg, i) => {
+          const prm = pp.find(p => p.idx === i);
+          return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
+        }).join('/')
+      : null;
+    if (ppTemplate && qk.length) {
+      L.push(`  const path = \`${ppTemplate}\`;`);
+      L.push(`  return request<${retType}>(\`\${path}?\${qs}\`, {`);
+    } else if (qk.length) {
+      L.push(`  return request<${retType}>(\`${urlPath(c)}?\${qs}\`, {`);
+    } else if (ppTemplate) {
+      L.push(`  return request<${retType}>(\`${ppTemplate}\`, {`);
+    } else {
+      L.push(`  return request<${retType}>(${JSON.stringify(urlPath(c))}, {`);
+    }
+    L.push(`    method: ${JSON.stringify(c.method)},`);
+    const hs = headersWithBodyType(c);
+    if (Object.keys(hs).length) {
+      L.push('    headers: {');
+      for (const [k, v] of Object.entries(hs)) L.push(`      ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
+      L.push('    } satisfies Record<string, string>,');
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      L.push(`    body: JSON.stringify({ ${bk.map(k => `${JSON.stringify(k)}: ${ca(k)}`).join(', ')} }),`);
+    } else if (bodyJson !== null) {
+      L.push('    body: JSON.stringify(payload),');
+    } else if (c.requestBody) {
+      L.push(`    body: ${JSON.stringify(c.requestBody)},`);
+    }
+    L.push('  });');
     L.push('}');
     L.push('');
   }
   return [
     { name: 'api_client.ts', language: 'typescript', content: L.join('\n') },
     {
+      name: 'tsconfig.json', language: 'json', content: JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          lib: ['ES2022', 'DOM'],
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+        },
+        include: ['api_client.ts'],
+      }, null, 2),
+    },
+    {
       name: 'package.json', language: 'json', content: JSON.stringify({
-        name: safeName(project.name).toLowerCase(),
+        name: safeName(project.name).toLowerCase() || 'api-client',
         version: '1.0.0',
         type: 'module',
-        scripts: { demo: 'tsx api_client.ts' },
+        scripts: {
+          demo: 'tsx api_client.ts',
+          typecheck: 'tsc --noEmit',
+        },
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
       }, null, 2),
     },
@@ -332,10 +649,13 @@ export function genTypeScript(project) {
 
 export function genGo(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const pkg = safeName(project.name).toLowerCase() || 'apiclient';
+  const hasBody = calls.some(c => c.requestBody);
   const L = [];
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
+  L.push('// Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('package main');
   L.push('');
   L.push('import (');
@@ -343,6 +663,7 @@ export function genGo(project) {
   L.push('\t"fmt"');
   L.push('\t"io"');
   L.push('\t"net/http"');
+  if (hasBody) L.push('\t"strings"');
   L.push(')');
   L.push('');
   L.push(`const baseURL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
@@ -350,14 +671,16 @@ export function genGo(project) {
   L.push('var client = &http.Client{}');
   L.push('');
   for (const c of calls) {
-    const fn = 'Get' === c.method ? 'fetchGet' : fnName(c);
+    const fn = pascal(names.get(c.id));
     L.push(`// ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
-    L.push(`func ${goFnName(c)}() (string, error) {`);
-    L.push(`\treq, err := http.NewRequest(${JSON.stringify(c.method)}, baseURL+${JSON.stringify(urlPath(c) + qsLiteral(c))}, nil)`);
+    L.push(`func ${fn}() (string, error) {`);
+    const body = c.requestBody;
+    const bodyArg = body ? `strings.NewReader(${JSON.stringify(body)})` : 'nil';
+    L.push(`\treq, err := http.NewRequest(${JSON.stringify(c.method)}, baseURL+${JSON.stringify(urlPath(c) + qsLiteral(c))}, ${bodyArg})`);
     L.push('\tif err != nil {');
     L.push('\t\treturn "", err');
     L.push('\t}');
-    const hs = stableHeaders(c);
+    const hs = headersWithBodyType(c);
     for (const [k, v] of Object.entries(hs)) {
       L.push(`\treq.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(s(v))})`);
     }
@@ -371,7 +694,7 @@ export function genGo(project) {
     L.push('\t\treturn "", err');
     L.push('\t}');
     L.push('\tif resp.StatusCode >= 400 {');
-    L.push('\t\treturn "", fmt.Errorf("HTTP %d", resp.StatusCode)');
+    L.push('\t\treturn "", fmt.Errorf("HTTP %d en %s: %s", resp.StatusCode, req.URL.Path, string(body[:min(len(body), 300)]))');
     L.push('\t}');
     L.push('\treturn string(body), nil');
     L.push('}');
@@ -380,7 +703,7 @@ export function genGo(project) {
   L.push('func main() {');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`\tdata, err := ${goFnName(demo)}()`);
+    L.push(`\tdata, err := ${pascal(names.get(demo.id))}()`);
     L.push('\tif err != nil {');
     L.push('\t\tpanic(err)');
     L.push('\t}');
@@ -399,25 +722,21 @@ export function genGo(project) {
   return [{ name: 'main.go', language: 'go', content: L.join('\n') }];
 }
 
-function goFnName(c) {
-  const base = fnName(c);
-  return base.charAt(0).toUpperCase() + base.slice(1);
-}
-
 /* ------------------------------------------------------------------ */
 /* Generador Java                                                      */
 /* ------------------------------------------------------------------ */
 
 export function genJava(project) {
-  const calls = project.selectedCalls;
-  return genJavaFiles(project, calls);
+  return genJavaFiles(project, project.selectedCalls);
 }
 
 function genJavaFiles(project, calls) {
+  const names = fnNames(calls);
   const cls = 'ApiClient';
   const L = [];
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
+  L.push('// Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('import java.net.URI;');
   L.push('import java.net.http.HttpClient;');
   L.push('import java.net.http.HttpRequest;');
@@ -431,19 +750,14 @@ function genJavaFiles(project, calls) {
   L.push('            .build();');
   L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
+    const fn = camel(names.get(c.id));
     L.push(`    /** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
     L.push(`    public static String ${fn}() throws Exception {`);
-    const hs = stableHeaders(c);
-    if (Object.keys(hs).length) {
-      L.push(`        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}))`);
-      L.push(`                .timeout(Duration.ofSeconds(30))`);
-      for (const [k, v] of Object.entries(hs)) {
-        L.push(`                .header(${JSON.stringify(k)}, ${JSON.stringify(s(v))})`);
-      }
-    } else {
-      L.push(`        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}))`);
-      L.push(`                .timeout(Duration.ofSeconds(30))`);
+    const hs = headersWithBodyType(c);
+    L.push(`        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}))`);
+    L.push('                .timeout(Duration.ofSeconds(30))');
+    for (const [k, v] of Object.entries(hs)) {
+      L.push(`                .header(${JSON.stringify(k)}, ${JSON.stringify(s(v))})`);
     }
     const body = c.requestBody;
     if (body) {
@@ -454,7 +768,8 @@ function genJavaFiles(project, calls) {
     L.push('                ;');
     L.push('        HttpResponse<String> resp = HTTP.send(builder.build(), HttpResponse.BodyHandlers.ofString());');
     L.push('        if (resp.statusCode() >= 400) {');
-    L.push('            throw new RuntimeException("HTTP " + resp.statusCode());');
+    L.push('            throw new RuntimeException("HTTP " + resp.statusCode() + " en ' + escBs(urlPath(c)) + ': "');
+    L.push('                + resp.body().substring(0, Math.min(300, resp.body().length())));');
     L.push('        }');
     L.push('        return resp.body();');
     L.push('    }');
@@ -463,7 +778,7 @@ function genJavaFiles(project, calls) {
   L.push('    public static void main(String[] args) throws Exception {');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`        String data = ${fnName(demo)}();`);
+    L.push(`        String data = ${camel(names.get(demo.id))}();`);
     L.push('        System.out.println(data.length() > 2000 ? data.substring(0, 2000) : data);');
   }
   L.push('    }');
@@ -478,9 +793,11 @@ function genJavaFiles(project, calls) {
 
 export function genCSharp(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const L = [];
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
+  L.push('// Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('using System;');
   L.push('using System.Net.Http;');
   L.push('using System.Threading.Tasks;');
@@ -491,29 +808,27 @@ export function genCSharp(project) {
   L.push('    private static readonly HttpClient Http = new HttpClient();');
   L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
+    const fn = pascal(names.get(c.id));
     L.push(`    // ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
     L.push(`    public static async Task<string> ${fn}()`);
     L.push('    {');
+    L.push('        using var req = new HttpRequestMessage(');
+    L.push(`            new HttpMethod(${JSON.stringify(c.method)}),`);
+    L.push(`            BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))});`);
     const hs = stableHeaders(c);
-    if (Object.keys(hs).length) {
-      L.push('        using var req = new HttpRequestMessage(');
-      L.push(`            new HttpMethod(${JSON.stringify(c.method)}),`);
-      L.push(`            BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))});`);
-      for (const [k, v] of Object.entries(hs)) {
-        L.push(`        req.Headers.TryAddWithoutValidation(${JSON.stringify(k)}, ${JSON.stringify(s(v))});`);
-      }
-    } else {
-      L.push('        using var req = new HttpRequestMessage(');
-      L.push(`            new HttpMethod(${JSON.stringify(c.method)}),`);
-      L.push(`            BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))});`);
+    for (const [k, v] of Object.entries(hs)) {
+      L.push(`        req.Headers.TryAddWithoutValidation(${JSON.stringify(k)}, ${JSON.stringify(s(v))});`);
     }
     const body = c.requestBody;
     if (body) {
       L.push(`        req.Content = new StringContent(${JSON.stringify(body)}, System.Text.Encoding.UTF8, ${JSON.stringify(c.requestBodyType === 'json' ? 'application/json' : 'text/plain')});`);
     }
     L.push('        using var resp = await Http.SendAsync(req);');
-    L.push('        resp.EnsureSuccessStatusCode();');
+    L.push('        if (!resp.IsSuccessStatusCode)');
+    L.push('        {');
+    L.push('            var err = await resp.Content.ReadAsStringAsync();');
+    L.push('            throw new HttpRequestException($"HTTP {(int)resp.StatusCode} en ' + escBs(urlPath(c)) + ': {err?.Substring(0, Math.Min(300, err.Length))}");');
+    L.push('        }');
     L.push('        return await resp.Content.ReadAsStringAsync();');
     L.push('    }');
     L.push('');
@@ -522,7 +837,7 @@ export function genCSharp(project) {
   L.push('    {');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`        var data = await ${fnName(demo)}();`);
+    L.push(`        var data = await ${pascal(names.get(demo.id))}();`);
     L.push('        Console.WriteLine(data.Length > 2000 ? data[..2000] : data);');
   }
   L.push('    }');
@@ -537,37 +852,31 @@ export function genCSharp(project) {
 
 export function genPHP(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const L = [];
   L.push('<?php');
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
+  L.push('// Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('');
   L.push(`$BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
   L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
+    const fn = names.get(c.id);
     L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
     L.push(`function ${fn}(string $baseUrl = '%%BASE%%'): string {`);
     L.push(`    $url = ($baseUrl === '%%BASE%%' ? $GLOBALS['BASE_URL'] : $baseUrl) . ${JSON.stringify(urlPath(c) + qsLiteral(c))};`);
-    const hs = stableHeaders(c);
+    const hs = headersWithBodyType(c);
     L.push('    $headers = [');
     for (const [k, v] of Object.entries(hs)) L.push(`        ${JSON.stringify(k + ': ' + s(v))},`);
     L.push('    ];');
     const body = c.requestBody;
-    if (body) {
-      L.push(`    $opts = ["http" => [`);
-      L.push(`        "method" => ${JSON.stringify(c.method)},`);
-      L.push(`        "header" => implode("\\r\\n", $headers),`);
-      L.push(`        "content" => ${JSON.stringify(body)},`);
-      L.push(`        "ignore_errors" => true,`);
-      L.push('    ]];');
-    } else {
-      L.push('    $opts = ["http" => [');
-      L.push(`        "method" => ${JSON.stringify(c.method)},`);
-      L.push(`        "header" => implode("\\r\\n", $headers),`);
-      L.push(`        "ignore_errors" => true,`);
-      L.push('    ]];');
-    }
+    L.push('    $opts = ["http" => [');
+    L.push(`        "method" => ${JSON.stringify(c.method)},`);
+    L.push('        "header" => implode("\\r\\n", $headers),');
+    if (body) L.push(`        "content" => ${JSON.stringify(body)},`);
+    L.push('        "ignore_errors" => true,');
+    L.push('    ]];');
     L.push('    $ctx = stream_context_create($opts);');
     L.push('    $data = @file_get_contents($url, false, $ctx);');
     L.push('    if ($data === false) {');
@@ -580,7 +889,7 @@ export function genPHP(project) {
   L.push('// Ejemplo de uso');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`$data = ${fnName(demo)}();`);
+    L.push(`$data = ${names.get(demo.id)}();`);
     L.push('$json = json_decode($data, true);');
     L.push('if ($json !== null) {');
     L.push('    echo json_encode($json, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), PHP_EOL;');
@@ -598,9 +907,11 @@ export function genPHP(project) {
 
 export function genRuby(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const L = [];
   L.push('# Cliente API generado con rae-web (modo manual).');
   L.push(`# Proyecto: ${project.name}`);
+  L.push('# Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('require "net/http"');
   L.push('require "json"');
   L.push('require "uri"');
@@ -608,11 +919,11 @@ export function genRuby(project) {
   L.push(`BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
   L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
+    const fn = names.get(c.id);
     L.push(`# ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
     L.push(`def ${fn}`);
     L.push(`  uri = URI.join(BASE_URL + "/", ${JSON.stringify(urlPath(c) + qsLiteral(c))})`);
-    const hs = stableHeaders(c);
+    const hs = headersWithBodyType(c);
     L.push(`  req = Net::HTTP::${rubyClassForMethod(c.method)}.new(uri)`);
     for (const [k, v] of Object.entries(hs)) {
       L.push(`  req[${JSON.stringify(k)}] = ${JSON.stringify(s(v))}`);
@@ -622,7 +933,9 @@ export function genRuby(project) {
       L.push(`  req.body = ${JSON.stringify(body)}`);
     }
     L.push('  resp = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == "https") { |h| h.request(req) }');
-    L.push('  raise "HTTP #{resp.code}" if resp.code.to_i >= 400');
+    L.push('  if resp.code.to_i >= 400');
+    L.push(`    raise "HTTP #{resp.code} en ${escBs(urlPath(c))}: #{(resp.body || "")[0, 300]}"`);
+    L.push('  end');
     L.push('  body = resp.body || ""');
     L.push('  begin');
     L.push('    JSON.parse(body)');
@@ -635,7 +948,7 @@ export function genRuby(project) {
   L.push('if $PROGRAM_NAME == __FILE__');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`  data = ${fnName(demo)}`);
+    L.push(`  data = ${names.get(demo.id)}`);
     L.push('  puts data.is_a?(String) ? data[0, 2000] : JSON.pretty_generate(data)[0, 2000]');
   }
   L.push('end');
@@ -657,9 +970,11 @@ export function genC(project) {
 }
 
 function genCFiles(project, calls) {
+  const names = fnNames(calls);
   const L = [];
   L.push('/* Cliente API generado con rae-web (modo manual). */');
   L.push(`/* Proyecto: ${project.name} */`);
+  L.push('/* Cada función replica una llamada observada (query y cuerpo literales). */');
   L.push('#include <stdio.h>');
   L.push('#include <stdlib.h>');
   L.push('#include <string.h>');
@@ -682,7 +997,7 @@ function genCFiles(project, calls) {
   L.push('}');
   L.push('');
   for (const c of calls) {
-    const fn = cFnName(c);
+    const fn = 'api_' + names.get(c.id);
     L.push(`/* ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'} */`);
     L.push(`static char *${fn}(void) {`);
     L.push('  CURL *curl = curl_easy_init();');
@@ -691,7 +1006,7 @@ function genCFiles(project, calls) {
     L.push('  m.data = malloc(1);');
     L.push('  m.data[0] = 0;');
     L.push(`  curl_easy_setopt(curl, CURLOPT_URL, BASE_URL "${escBs(urlPath(c) + qsLiteral(c))}");`);
-    const hs = stableHeaders(c);
+    const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
       L.push('  struct curl_slist *hs = NULL;');
       let first = true;
@@ -712,9 +1027,16 @@ function genCFiles(project, calls) {
     L.push('  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &m);');
     L.push('  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);');
     L.push('  CURLcode rc = curl_easy_perform(curl);');
+    L.push('  long code = 0;');
+    L.push('  if (rc == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);');
     L.push('  curl_easy_cleanup(curl);');
     L.push('  if (rc != CURLE_OK) {');
     L.push('    fprintf(stderr, "curl error: %s\\n", curl_easy_strerror(rc));');
+    L.push('    free(m.data);');
+    L.push('    return NULL;');
+    L.push('  }');
+    L.push('  if (code >= 400) {');
+    L.push('    fprintf(stderr, "HTTP %ld: %.300s\\n", code, m.data ? m.data : "");');
     L.push('    free(m.data);');
     L.push('    return NULL;');
     L.push('  }');
@@ -726,7 +1048,7 @@ function genCFiles(project, calls) {
   L.push('  curl_global_init(CURL_GLOBAL_ALL);');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`  char *data = ${cFnName(demo)}();`);
+    L.push(`  char *data = api_${names.get(demo.id)}();`);
     L.push('  if (data) {');
     L.push('    if (strlen(data) > 2000) data[2000] = 0;');
     L.push('    printf("%s\\n", data);');
@@ -740,17 +1062,13 @@ function genCFiles(project, calls) {
   return [{ name: 'api_client.c', language: 'c', content: L.join('\n') }];
 }
 
-function cFnName(c) {
-  const base = fnName(c);
-  return 'api_' + base;
-}
-
 /* ------------------------------------------------------------------ */
 /* Generador PowerShell                                                */
 /* ------------------------------------------------------------------ */
 
 export function genPowerShell(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const L = [];
   L.push('# Cliente API generado con rae-web (modo manual).');
   L.push(`# Proyecto: ${project.name}`);
@@ -759,38 +1077,30 @@ export function genPowerShell(project) {
   L.push(`$BaseUrl = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
   L.push('');
   for (const c of calls) {
-    const fn = fnName(c);
+    const fn = names.get(c.id);
     L.push(`# ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
     L.push(`function ${fn} {`);
     L.push('    [CmdletBinding()]');
     L.push('    param()');
     const hs = stableHeaders(c);
+    L.push('    $headers = @{');
     if (Object.keys(hs).length) {
-      L.push('    $headers = @{');
       for (const [k, v] of Object.entries(hs)) {
         L.push(`        ${JSON.stringify(k)} = ${JSON.stringify(s(v))}`);
       }
-      L.push('    }');
-    } else {
-      L.push('    $headers = @{}');
     }
+    L.push('    }');
     const body = c.requestBody;
+    L.push('    try {');
     if (body) {
-      L.push(`    $body = ${JSON.stringify(body)}`);
-      L.push('    try {');
-      L.push(`        $resp = Invoke-RestMethod -Uri ($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}) -Method ${c.method} -Headers $headers -Body $body -ContentType ${JSON.stringify(c.requestBodyType === 'json' ? 'application/json' : 'text/plain')} -ErrorAction Stop`);
-      L.push('    } catch {');
-      L.push('        Write-Error $_.Exception.Message');
-      L.push('        return $null');
-      L.push('    }');
+      L.push(`        $resp = Invoke-RestMethod -Uri ($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}) -Method ${c.method} -Headers $headers -Body ${JSON.stringify(body)} -ContentType ${JSON.stringify(c.requestBodyType === 'json' ? 'application/json' : 'text/plain')} -ErrorAction Stop`);
     } else {
-      L.push('    try {');
       L.push(`        $resp = Invoke-RestMethod -Uri ($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}) -Method ${c.method} -Headers $headers -ErrorAction Stop`);
-      L.push('    } catch {');
-      L.push('        Write-Error $_.Exception.Message');
-      L.push('        return $null');
-      L.push('    }');
     }
+    L.push('    } catch {');
+    L.push('        Write-Error $_.Exception.Message');
+    L.push('        return $null');
+    L.push('    }');
     L.push('    return $resp');
     L.push('}');
     L.push('');
@@ -798,7 +1108,7 @@ export function genPowerShell(project) {
   L.push('# Ejemplo de uso');
   const demo = demoCall(calls);
   if (demo) {
-    L.push(`$data = ${fnName(demo)}`);
+    L.push(`$data = ${names.get(demo.id)}`);
     L.push('$data | ConvertTo-Json -Depth 10');
   }
   L.push('');
@@ -811,6 +1121,7 @@ export function genPowerShell(project) {
 
 export function genOpenApi(project) {
   const calls = project.selectedCalls;
+  const names = fnNames(calls);
   const host = urlHost(calls[0]) || 'https://example.com';
   const spec = {
     openapi: '3.0.3',
@@ -828,11 +1139,14 @@ export function genOpenApi(project) {
     if (!['get', 'post', 'put', 'delete', 'patch', 'head', 'options'].includes(method)) continue;
     const item = spec.paths[p] || (spec.paths[p] = {});
     const op = item[method] || (item[method] = {});
-    op.operationId = fnName(c);
+    op.operationId = names.get(c.id);
     op.summary = c.endpointName || `${c.method} ${p}`;
     const params = [];
     for (const [k, v] of Object.entries(c.query || {})) {
       params.push({ name: k, in: 'query', required: false, schema: { type: 'string', example: s(v) } });
+    }
+    for (const pp of pathParams(c)) {
+      params.push({ name: pp.name, in: 'path', required: true, schema: { type: 'string', example: pp.value } });
     }
     if (params.length) op.parameters = params;
     const hs = stableHeaders(c);
@@ -850,10 +1164,15 @@ export function genOpenApi(project) {
       };
     }
     const resps = {};
-    resps[String(c.status ?? 200)] = {
-      description: 'Respuesta observada en el tráfico',
-      content: { [c.mimeType || 'application/json']: { schema: { type: 'string', example: s(c.responseBody).slice(0, 500) } } },
-    };
+    if (isNoBodyStatus(c)) {
+      // 204/205/304: sin contenido según la especificación OpenAPI
+      resps[String(c.status)] = { description: 'Respuesta observada en el tráfico (sin cuerpo)' };
+    } else {
+      resps[String(c.status ?? 200)] = {
+        description: 'Respuesta observada en el tráfico',
+        content: { [c.mimeType || 'application/json']: { schema: { type: 'string', example: s(c.responseBody).slice(0, 500) } } },
+      };
+    }
     op.responses = resps;
   }
   return [{ name: 'openapi.json', language: 'json', content: JSON.stringify(spec, null, 2) }];
@@ -868,11 +1187,11 @@ export const GENERATORS = {
   javascript: { id: 'javascript', label: 'JavaScript (fetch)', ext: '.mjs', gen: genJavaScript },
   typescript: { id: 'typescript', label: 'TypeScript', ext: '.ts', gen: genTypeScript },
   go: { id: 'go', label: 'Go (net/http)', ext: '.go', gen: genGo },
-  java: { id: 'java', label: 'Java (HttpClient)', ext: '.java', gen: (p) => genJavaFiles(p, p.selectedCalls) },
+  java: { id: 'java', label: 'Java (HttpClient)', ext: '.java', gen: genJava },
   csharp: { id: 'csharp', label: 'C# (HttpClient)', ext: '.cs', gen: genCSharp },
   php: { id: 'php', label: 'PHP (stream)', ext: '.php', gen: genPHP },
   ruby: { id: 'ruby', label: 'Ruby (Net::HTTP)', ext: '.rb', gen: genRuby },
-  c: { id: 'c', label: 'C (libcurl)', ext: '.c', gen: (p) => genCFiles(p, p.selectedCalls) },
+  c: { id: 'c', label: 'C (libcurl)', ext: '.c', gen: genC },
   powershell: { id: 'powershell', label: 'PowerShell 7+', ext: '.ps1', gen: genPowerShell },
   openapi: { id: 'openapi', label: 'OpenAPI 3.0 (JSON)', ext: '.json', gen: genOpenApi },
 };
@@ -888,10 +1207,10 @@ export function genReadme(project, langId) {
   L.push('');
   L.push('## Endpoints');
   L.push('');
-  L.push('| # | Método | Ruta | Estado observado |');
-  L.push('|---|--------|------|-------------------|');
+  L.push('| # | Método | Ruta | Estado | Parámetros configurables |');
+  L.push('|---|--------|------|--------|---------------------------|');
   calls.forEach((c, i) => {
-    L.push(`| ${i + 1} | ${c.method} | ${urlPath(c)}${qsLiteral(c) ? qsLiteral(c).slice(0, 30) + '…' : ''} | ${c.status ?? '?'} |`);
+    L.push(`| ${i + 1} | ${c.method} | ${urlPath(c)}${qsLiteral(c) ? qsLiteral(c).slice(0, 30) + '…' : ''} | ${c.status ?? '?'} | ${paramSummary(c)} |`);
   });
   L.push('');
   L.push('## Autenticación detectada');
@@ -904,13 +1223,23 @@ export function genReadme(project, langId) {
       L.push(`- **${urlPath(c)}**: ${a.join('; ')}`);
     }
   }
-  if (!anyAuth) L.push('- No se detectaron credenciales en el tráfico.');
+  if (!anyAuth) L.push('- No se detectaron credenciales en el tráfico capturado.');
   L.push('');
-  L.push('## Advertencias');
+  L.push('## Notas');
   L.push('');
-  L.push('- Las credenciales viajan incrustadas en el código (convención rae: cero configuración).');
+  if (langId === 'python' || langId === 'javascript' || langId === 'typescript') {
+    L.push('- Los valores observados (query, segmentos de ruta y cuerpo) van como **valores por defecto** de cada función: sobrescríbelos al llamar (p. ej. `get_v1_products(limit="10")`).');
+  } else {
+    L.push('- Cada función replica la llamada observada tal cual (query y cuerpo literales).');
+  }
+  const noBody = calls.filter(isNoBodyStatus);
+  if (noBody.length) {
+    L.push(`- Los endpoints con estado **${noBody.map(c => c.status).join(', ')}** responden sin cuerpo: la función devuelve \`None\`/\`null\` sin intentar leer la respuesta.`);
+  }
+  if (anyAuth) {
+    L.push('- Las credenciales detectadas viajan incrustadas en el código (convención rae: cero configuración). Si expiran, vuelve a capturar el tráfico y regenera.');
+  }
   L.push('- Si el sitio rediseña su frontend, este cliente **no se rompe**: consume la misma API que la web (la ventaja sobre un scraper).');
-  L.push('- Si las sesiones expiran, vuelve a capturar y regenera el cliente.');
   L.push('');
   return [{ name: 'README.md', language: 'markdown', content: L.join('\n') }];
 }
@@ -927,3 +1256,5 @@ export function genBundle(project, langIds) {
   files.push({ name: 'project.json', language: 'json', content: JSON.stringify(project.toJSON(), null, 2) });
   return files;
 }
+
+

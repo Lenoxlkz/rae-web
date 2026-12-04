@@ -190,8 +190,8 @@ test('generador Python produce código ejecutable en estructura', () => {
   const out = GENERATORS.python.gen(project);
   const code = out[0].content;
   assert.ok(code.includes('import requests'));
-  assert.ok(code.includes('def get_v1_products()'));
-  assert.ok(code.includes('def post_cart_add()'));
+  assert.ok(code.includes('def get_v1_products('));
+  assert.ok(code.includes('def post_cart_add('));
   assert.ok(code.includes('Bearer tok-1'));
   assert.ok(code.includes('json=payload'));
 });
@@ -202,11 +202,51 @@ test('generador JavaScript usa fetch nativo', () => {
   assert.ok(code.includes('BASE_URL'));
 });
 
-test('generador TypeScript exporta funciones', () => {
+test('generador TypeScript: contrato de producción (tipos, 204, params, strict)', () => {
   const files = GENERATORS.typescript.gen(project);
   assert.ok(files.some(f => f.name === 'package.json'));
+  assert.ok(files.some(f => f.name === 'tsconfig.json'));
   const code = files[0].content;
   assert.ok(code.includes('export async function'));
+  // los errores del análisis: sin cast de Promise ni ApiResponse imprecisa
+  assert.ok(!code.includes('as ApiResponse'));
+  assert.ok(!code.includes('ApiResponse'));
+  // request central con await y manejo de 204
+  assert.ok(code.includes('async function request<'));
+  assert.ok(code.includes('await resp.json()'));
+  assert.ok(code.includes('resp.status === 204'));
+  // errores con estado, ruta y cuerpo
+  assert.ok(code.includes('class ApiError'));
+  // query como parámetro con valor por defecto observado
+  assert.ok(code.includes('URLSearchParams'));
+  assert.ok(code.includes('limit = "5"'));
+  // tipos concretos por endpoint (inferidos de la respuesta observada)
+  assert.ok(code.includes('GetV1ProductsResponse'));
+});
+
+test('generador TypeScript: tipos por endpoint y 204 → null', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({
+      method: 'GET', url: 'https://a.dev/api/users/42',
+      status: 200, mimeType: 'application/json',
+      responseBody: '{"id": "42", "name": "Ana", "active": true}',
+    }),
+    new HttpCall({
+      method: 'POST', url: 'https://a.dev/api/views',
+      status: 204, mimeType: 'application/json',
+      requestBody: '{"slug": "x", "lang": "es"}', requestBodyType: 'json',
+    }),
+  ]});
+  const files = GENERATORS.typescript.gen(p);
+  const code = files[0].content;
+  // tipos inferidos de la respuesta real
+  assert.ok(code.includes('export interface GetUsersResponse'));
+  assert.ok(code.includes('"active": boolean'));
+  // 204 → Promise<null>, sin leer el cuerpo
+  assert.ok(code.includes('Promise<null>'));
+  // segmento de ruta como parámetro con encode
+  assert.ok(code.includes('userId'));
+  assert.ok(code.includes('encodeURIComponent'));
 });
 
 test('generador Go compila en estructura (package main, net/http)', () => {
@@ -214,6 +254,12 @@ test('generador Go compila en estructura (package main, net/http)', () => {
   assert.ok(code.includes('package main'));
   assert.ok(code.includes('net/http'));
   assert.ok(code.includes('func Get'));
+});
+
+test('generador Go: los cuerpos POST no se descartan', () => {
+  const code = GENERATORS.go.gen(project)[0].content;
+  assert.ok(code.includes('strings.NewReader'), 'el body debe enviarse');
+  assert.ok(code.includes('"Content-Type": "application/json"') || code.includes('"Content-Type","application/json"') || /Content-Type.*application\/json/.test(code));
 });
 
 test('generador Java usa HttpClient de Java 11+', () => {
@@ -261,10 +307,44 @@ test('generador OpenAPI 3.0 válido en campos clave', () => {
   assert.ok(spec.components.securitySchemes.ApiKeyAuth);
 });
 
+test('generadores: nombres únicos ante endpoints duplicados', () => {
+  const c1 = new HttpCall({ method: 'GET', url: 'https://a.dev/api/list' });
+  const c2 = new HttpCall({ method: 'GET', url: 'https://a.dev/api/list' });
+  const p = new Project({ name: 'Dup', calls: [c1, c2] });
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  assert.ok(ts.includes('async function getApiList('));
+  assert.ok(ts.includes('async function getApiList2('));
+  const py = GENERATORS.python.gen(p)[0].content;
+  assert.ok(py.includes('def get_api_list(') && py.includes('def get_api_list_2('));
+});
+
+test('generadores: POST JSON sin Content-Type lo añade', () => {
+  const p = new Project({ name: 'CT', calls: [
+    new HttpCall({
+      method: 'POST', url: 'https://a.dev/api/ping',
+      requestBody: '{"a": 1}', requestBodyType: 'json', status: 200, mimeType: 'application/json',
+    }),
+  ]});
+  const py = GENERATORS.python.gen(p)[0].content;
+  assert.ok(py.includes('"Content-Type": "application/json"'));
+  const go = GENERATORS.go.gen(p)[0].content;
+  assert.ok(/Content-Type.*application\/json/.test(go));
+});
+
 test('genReadme documenta endpoints', () => {
   const md = genReadme(project, 'python')[0].content;
   assert.ok(md.includes('/v1/products'));
   assert.ok(md.includes('Bearer tok-1'.slice(0, 10)));
+});
+
+test('genReadme: 204 documentado y sin advertencias de credenciales inexistentes', () => {
+  const p = new Project({ name: 'NoAuth', calls: [
+    new HttpCall({ method: 'POST', url: 'https://a.dev/api/views', status: 204,
+      requestBody: '{}', requestBodyType: 'json', mimeType: 'application/json' }),
+  ]});
+  const md = genReadme(p, 'typescript')[0].content;
+  assert.ok(md.includes('204'));
+  assert.ok(!md.includes('incrustadas'), 'no debe advertir credenciales que no existen');
 });
 
 test('genBundle empaqueta todo', () => {
