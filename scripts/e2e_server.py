@@ -102,7 +102,8 @@ def main():
             "const calls = JSON.parse(readFileSync('" + WORK + "/calls.json', 'utf8'));\n"
             "const p = new Project({ name: 'Tienda Demo E2E', calls: calls.map(c => new HttpCall({ ...c, selected: true })) });\n"
             "writeFileSync('" + WORK + "/api_client.py', cg.GENERATORS.python.gen(p)[0].content);\n"
-            "writeFileSync('" + WORK + "/api_client.mjs', cg.GENERATORS.javascript.gen(p)[0].content);\n"
+            "const jsFiles = cg.GENERATORS.javascript.gen(p);\n"
+            "for (const f of jsFiles) writeFileSync('" + WORK + "/' + f.name, f.content);\n"
             "console.log('GENERATED');\n"
         )
         with open(f"{WORK}/gen_clients.mjs", "w") as f:
@@ -115,8 +116,9 @@ def main():
         ok_py = r.returncode == 0 and "Martillo" in r.stdout
         check("10. cliente Python EJECUTADO devuelve datos reales", ok_py, (r.stdout or r.stderr)[:150])
 
-        # 11. EJECUTAR el cliente JS contra la API real
-        r = subprocess.run(["node", f"{WORK}/api_client.mjs"], capture_output=True, text=True, timeout=60)
+        # 11. EJECUTAR el cliente JS contra la API real (demo.mjs invoca todos
+        #     los endpoints del tráfico capturado: prueba de integración real)
+        r = subprocess.run(["node", f"{WORK}/demo.mjs"], capture_output=True, text=True, timeout=60)
         ok_js = r.returncode == 0 and "Martillo" in r.stdout
         check("11. cliente JavaScript EJECUTADO devuelve datos reales", ok_js, (r.stdout or r.stderr)[:150])
 

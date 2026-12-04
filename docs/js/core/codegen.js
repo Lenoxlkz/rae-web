@@ -60,7 +60,14 @@ function headersWithBodyType(call) {
 /** Nombre base de función para un endpoint curado. */
 function fnName(call) {
   let id = safeName(call.endpointName || call.defaultEndpointName);
-  id = id.replace(/_\d+$/, ''); // get_users_42 → get_users (el 42 pasa a ser parámetro)
+  // quitar sufijos de segmentos variables: get_users_42 → get_users,
+  // post_lang_es → post_lang (eslugs van como parámetro)
+  const pp = pathParams(call);
+  for (const p of pp) {
+    const re = new RegExp(`_${escapeRe(p.value)}$`);
+    id = id.replace(re, '');
+  }
+  id = id.replace(/_\d+$/, '');
   if (RESERVED_WORDS.has(id.toLowerCase())) id = 'fn_' + id;
   return id || 'call';
 }
@@ -122,20 +129,46 @@ function singular(word) {
   return word;
 }
 
-/** Segmentos de ruta variables (numéricos o UUID) expuestos como parámetros. */
+/**
+ * Segmentos variables de ruta: los numéricos/UUID (userId) y los slugs de
+ * texto que claramente son VALORES, no nombres de recurso. Se exponen como
+ * parámetros con el valor observado por defecto.
+ *
+ * Un segmento es slug solo si:
+ *  - tiene guiones (one-piece, mi-pagina-2) — señal fuerte de valor, o
+ *  - sigue a lang/language/locale y parece código de idioma (es, en, pt-BR), o
+ *  - sigue a un segmento "portador de valor" (genre, category, type, …).
+ * Los nombres de recurso (products, users) NUNCA son slugs.
+ */
+const VALUE_BEARING = new Set(['genre', 'genres', 'lang', 'language', 'locale',
+  'category', 'categories', 'cat', 'type', 'types', 'kind', 'status', 'sort',
+  'order', 'tag', 'tags', 'country', 'region', 'city', 'state', 'author',
+  'user', 'users', 'source', 'format', 'mode', 'list', 'group', 'topic']);
+
 function pathParams(call) {
   try {
     const segs = new URL(call.url).pathname.split('/');
     const out = [];
     for (let i = 1; i < segs.length; i++) {
       const seg = decodeURIComponent(segs[i]);
+      if (!seg) continue;
+      const prev = (segs[i - 1] || '').toLowerCase();
       const isId = /^\d+$/.test(seg) ||
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg);
-      if (isId && segs[i - 1]) {
-        out.push({ name: safeName(singular(segs[i - 1]) + '_id'), value: seg, idx: i });
+      // slug: con guiones (one-piece), o código de idioma, o valor tras genre/category/…
+      const isSlug = !isId && i >= 2 && prev && (
+        /^[a-z0-9]+(-[a-z0-9]+)+$/i.test(seg) ||                       // one-piece
+        (/^(lang|language|locale)$/.test(prev) && /^[a-z]{2}(-[a-z]{2})?$/i.test(seg)) || // es, pt-BR
+        (VALUE_BEARING.has(prev) && /^[a-z0-9][a-z0-9_-]*$/i.test(seg)) // genre/drama
+      );
+      if ((isId || isSlug) && prev) {
+        const base = isId ? singular(prev) + '_id' : prev;
+        out.push({ name: safeName(base), value: seg, idx: i, kind: isId ? 'id' : 'slug' });
       }
     }
-    return out;
+    // un nombre de parámetro solo una vez (nos quedamos con el primero)
+    const seen = new Set();
+    return out.filter(p => (seen.has(p.name) ? false : seen.add(p.name)));
   } catch { return []; }
 }
 
@@ -158,6 +191,8 @@ function tryParseJson(text) {
 }
 
 function escBs(t) { return s(t).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); }
+
+function escapeRe(t) { return s(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 /** Query string literal (para lenguajes que replican la llamada tal cual). */
 function qsLiteral(call) {
@@ -351,8 +386,14 @@ export function genJavaScript(project) {
   L.push('// observados van como valores por defecto: pasa los tuyos al llamar.');
   L.push('// Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
   L.push('// HTTP incluyen estado, ruta y el cuerpo de la respuesta del servidor.');
+  L.push('// La URL base es configurable con setBaseUrl().');
   L.push('');
-  L.push(`const BASE_URL = ${JSON.stringify(host || 'https://example.com')};`);
+  L.push(`export let BASE_URL = ${JSON.stringify(host || 'https://example.com')};`);
+  L.push('');
+  L.push('/** Cambia la URL base (p. ej. para apuntar a staging o a un proxy). */');
+  L.push('export function setBaseUrl(url) {');
+  L.push('  BASE_URL = url.replace(/\\/$/, "");');
+  L.push('}');
   if (withCookies) {
     L.push(`const COOKIE = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
   }
@@ -366,12 +407,15 @@ export function genJavaScript(project) {
   L.push('      ...(init.headers || {}),');
   L.push('    },');
   L.push('  });');
+  L.push('  // 304 no es "ok" para fetch pero SÍ es una respuesta sin cuerpo válida:');
+  L.push('  // comprobarlo ANTES de lanzar el error');
+  L.push('  if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null;');
   L.push('  if (!resp.ok) {');
   L.push('    let detail = "";');
   L.push('    try { detail = await resp.text(); } catch {}');
   L.push('    throw new Error(`HTTP ${resp.status} en ${path}: ${detail.slice(0, 300)}`);');
   L.push('  }');
-  L.push('  if (resp.status === 204 || resp.headers.get("content-length") === "0") return null;');
+  L.push('  if (resp.headers.get("content-length") === "0") return null;');
   L.push('  const ct = resp.headers.get("content-type") || "";');
   L.push('  return ct.includes("json") ? await resp.json() : await resp.text();');
   L.push('}');
@@ -435,26 +479,74 @@ export function genJavaScript(project) {
     L.push('}');
     L.push('');
   }
-  L.push('// Ejemplo de uso (los tests de rae-web ejecutan este bloque contra la API real)');
-  const demo = demoCall(calls);
-  if (demo) {
-    L.push(`${camel(names.get(demo.id))}()`);
-    L.push('  .then((d) => console.log(d === null ? "null" : JSON.stringify(d, null, 2).slice(0, 2000)))');
-    L.push('  .catch((e) => console.error("Fallo:", e.message));');
-  }
+  return [
+    { name: 'api_client.mjs', language: 'javascript', content: L.join('\n') },
+    { name: 'demo.mjs', language: 'javascript', content: genJsDemo(calls, names) },
+  ];
+}
+
+/** Demo ejecutable JS: invoca TODOS los endpoints (prueba de integración). */
+function genJsDemo(calls, names) {
+  const L = [];
+  L.push('// Demo de integración: llama a todos los endpoints del cliente generado.');
+  L.push('// Ejecutar: node demo.mjs   (npm run demo si añades el script)');
+  L.push(`import { ${calls.map(c => camel(names.get(c.id))).join(', ')} } from "./api_client.mjs";`);
   L.push('');
-  return [{ name: 'api_client.mjs', language: 'javascript', content: L.join('\n') }];
+  L.push('async function main() {');
+  L.push('  const endpoints = [');
+  calls.forEach(c => {
+    const fn = camel(names.get(c.id));
+    const pp = pathParams(c);
+    const qk = Object.keys(c.query || {});
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const am = argMapper([...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])]);
+    const ca = k => camel(am.get(k));
+    const parts = [];
+    for (const k of qk) parts.push(`${ca(k)}: ${JSON.stringify(s(c.query[k]))}`);
+    for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
+    if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
+    const call = parts.length ? `${fn}({ ${parts.join(', ')} })` : `${fn}()`;
+    L.push(`  ["${c.method} ${urlPath(c)}", () => ${call}],`);
+  });
+  L.push('  ];');
+  L.push('  let ok = 0;');
+  L.push('  let fail = 0;');
+  L.push('  for (const [label, invoke] of endpoints) {');
+  L.push('    try {');
+  L.push('      const data = await invoke();');
+  L.push('      const resumen = data === null ? "204/304 → null" : JSON.stringify(data).slice(0, 120);');
+  L.push('      console.log(`OK   ${label} → ${resumen}`);');
+  L.push('      ok++;');
+  L.push('    } catch (e) {');
+  L.push('      console.error(`FAIL ${label} → ${e.message.slice(0, 160)}`);');
+  L.push('      fail++;');
+  L.push('    }');
+  L.push('  }');
+  L.push('  console.log(`\\n${ok} OK, ${fail} FAIL de ${endpoints.length} endpoints`);');
+  L.push('  if (fail > 0) throw new Error(`${fail} endpoint(s) fallaron`);');
+  L.push('}');
+  L.push('');
+  L.push('main().catch((e) => {');
+  L.push('  console.error("Error fatal del demo:", e);');
+  L.push('  throw e;');
+  L.push('});');
+  L.push('');
+  return L.join('\n');
 }
 
 /* ------------------------------------------------------------------ */
 /* Generador TypeScript                                                */
 /* ------------------------------------------------------------------ */
 
-/** Tipo TS para un valor JSON observado. */
+/**
+ * Tipo TS para un valor JSON observado. Los null observados se amplían a
+ * unknown: un null en la muestra no garantiza que el campo sea siempre null.
+ */
 function tsType(v, depth = 0) {
-  if (v === null) return 'null';
+  if (v === null) return 'unknown';
   if (typeof v === 'string') return 'string';
-  if (typeof v === 'number') return Number.isInteger(v) ? 'number' : 'number';
+  if (typeof v === 'number') return 'number';
   if (typeof v === 'boolean') return 'boolean';
   if (Array.isArray(v)) {
     if (!v.length) return 'unknown[]';
@@ -469,6 +561,31 @@ function tsType(v, depth = 0) {
     return entries.length ? `{\n    ${entries.join(';\n    ')};\n  }` : 'Record<string, never>';
   }
   return 'unknown';
+}
+
+/**
+ * Forma de validación runtime espejo de tsType: un valor anidado que describe
+ * la estructura esperada, usada por validate() en el cliente generado.
+ */
+function shapeOf(v, depth = 0) {
+  if (v === null) return null;
+  if (typeof v === 'string') return 'string';
+  if (typeof v === 'number') return 'number';
+  if (typeof v === 'boolean') return 'boolean';
+  if (Array.isArray(v)) {
+    const inner = v.length ? shapeOf(v[0], depth + 1) : null;
+    return inner === null ? null : { __array: inner };
+  }
+  if (typeof v === 'object') {
+    if (depth > 6) return null;
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      const sh = shapeOf(val, depth + 1);
+      if (sh !== null) out[k] = sh;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  return null;
 }
 
 /** Nombre de tipo por endpoint: GetV1ProductsResponse. */
@@ -492,14 +609,23 @@ export function genTypeScript(project) {
   L.push(' * observados van como valores por defecto: pasa los tuyos al llamar.');
   L.push(' * Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
   L.push(' * HTTP (ApiError) incluyen estado, ruta y cuerpo de la respuesta.');
+  L.push(' * Cada respuesta JSON se VALIDA en runtime contra la forma observada');
+  L.push(' * (ApiValidationError si el servidor cambia el contrato).');
   L.push(' */');
   L.push('');
-  L.push(`export const BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
+  // URL base configurable: importable para leerla, setBaseUrl() para cambiarla
+  L.push(`export let BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
+  L.push('');
+  L.push('/** Cambia la URL base (p. ej. para apuntar a staging o a un proxy). */');
+  L.push('export function setBaseUrl(url: string): void {');
+  L.push('  BASE_URL = url.replace(/\\/$/, "");');
+  L.push('}');
   if (withCookies) {
+    L.push('');
     L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
   }
   L.push('');
-  // tipos
+  // errores
   L.push('/** Error HTTP: incluye estado, ruta y el cuerpo de la respuesta. */');
   L.push('export class ApiError extends Error {');
   L.push('  constructor(');
@@ -512,9 +638,49 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
+  L.push('/** La respuesta no tiene la forma observada cuando se capturó el tráfico. */');
+  L.push('export class ApiValidationError extends Error {');
+  L.push('  constructor(');
+  L.push('    public readonly path: string,');
+  L.push('    public readonly issues: string[],');
+  L.push('  ) {');
+  L.push('    super(`Respuesta de ${path} no coincide con el contrato observado: ${issues.join("; ")}`);');
+  L.push('    this.name = "ApiValidationError";');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  // validador runtime de formas
+  L.push('type Shape = null | "string" | "number" | "boolean" | { __array: Shape } | { [k: string]: Shape };');
+  L.push('');
+  L.push('/** Valida en runtime que la respuesta tenga la forma observada. */');
+  L.push('function validate(value: unknown, shape: Shape, path: string, issues: string[]): void {');
+  L.push('  if (shape === null || shape === undefined) return;');
+  L.push('  if (typeof shape === "string") {');
+  L.push('    if (typeof value !== shape) issues.push(`${path}: esperaba ${shape}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__array" in shape) {');
+  L.push('    if (!Array.isArray(value)) {');
+  L.push('      issues.push(`${path}: esperaba array, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('      return;');
+  L.push('    }');
+  L.push('    value.forEach((item, i) => validate(item, shape.__array, `${path}[${i}]`, issues));');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if (typeof value !== "object" || value === null || Array.isArray(value)) {');
+  L.push('    issues.push(`${path}: esperaba objeto, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  const obj = value as Record<string, unknown>;');
+  L.push('  for (const key of Object.keys(shape)) {');
+  L.push('    if (!(key in obj)) issues.push(`${path}.${key}: falta en la respuesta`);');
+  L.push('    else validate(obj[key], (shape as Record<string, Shape>)[key], `${path}.${key}`, issues);');
+  L.push('  }');
+  L.push('}');
+  L.push('');
   // helper central
-  L.push('/** Petición central: lanza ApiError, devuelve null en 204/205/304, parsea JSON. */');
-  L.push('async function request<T>(path: string, init: RequestInit = {}): Promise<T> {');
+  L.push('/** Petición central: 204/205/304 → null; ApiError con detalle; JSON validado. */');
+  L.push('async function request<T>(path: string, shape: Shape, init: RequestInit = {}): Promise<T> {');
   L.push('  const resp = await fetch(BASE_URL + path, {');
   L.push('    ...init,');
   L.push('    headers: {');
@@ -522,26 +688,41 @@ export function genTypeScript(project) {
   L.push('      ...(init.headers as Record<string, string> | undefined),');
   L.push('    },');
   L.push('  });');
+  L.push('  // 304 no es "ok" para fetch pero SÍ es una respuesta sin cuerpo válida:');
+  L.push('  // comprobarlo ANTES de lanzar ApiError');
+  L.push('  if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null as T;');
   L.push('  if (!resp.ok) {');
   L.push('    let detail = "";');
   L.push('    try { detail = await resp.text(); } catch { /* cuerpo ilegible */ }');
   L.push('    throw new ApiError(resp.status, path, detail);');
   L.push('  }');
-  L.push('  if (resp.status === 204 || resp.status === 205 || resp.status === 304) return null as T;');
   L.push('  if (resp.headers.get("content-length") === "0") return null as T;');
   L.push('  const ct = resp.headers.get("content-type") ?? "";');
-  L.push('  return (ct.includes("json") ? await resp.json() : await resp.text()) as T;');
+  L.push('  if (!ct.includes("json")) return await resp.text() as T;');
+  L.push('  const data: unknown = await resp.json();');
+  L.push('  const issues: string[] = [];');
+  L.push('  validate(data, shape, "$", issues);');
+  L.push('  if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
+  L.push('  return data as T; // ya validado: la forma coincide con el contrato observado');
   L.push('}');
   L.push('');
   // tipos por endpoint inferidos de la respuesta observada
   const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
   const typedCalls = calls.filter(hasJsonResp);
+  const shapeConsts = [];
   if (typedCalls.length) {
-    L.push('/* Tipos inferidos de las respuestas observadas en el tráfico capturado. */');
+    L.push('/* Formas observadas (validación runtime) y tipos por endpoint. */');
     for (const c of typedCalls) {
       const parsed = tryParseJson(c.responseBody);
-      L.push(`/** Respuesta observada de ${c.method} ${urlPath(c)}. */`);
-      L.push(`export interface ${tsTypeName(c, names)} ${tsType(parsed !== null ? parsed : {})};`);
+      const tn = tsTypeName(c, names);
+      const shape = shapeOf(parsed !== null ? parsed : {});
+      const constName = 'SHAPE_' + tn;
+      shapeConsts.push([c.id, constName, shape]);
+      L.push(`/** Forma observada de la respuesta de ${c.method} ${urlPath(c)}. */`);
+      L.push(`const ${constName}: Shape = ${JSON.stringify(shape)};`);
+      L.push('');
+      L.push(`/** Respuesta observada de ${c.method} ${urlPath(c)} (null observado → unknown). */`);
+      L.push(`export interface ${tn} ${tsType(parsed !== null ? parsed : {})};`);
       L.push('');
     }
   }
@@ -552,7 +733,9 @@ export function genTypeScript(project) {
     const qk = Object.keys(c.query || {});
     const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
     const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
-    const retType = hasJsonResp(c) ? tsTypeName(c, names) : (isNoBodyStatus(c) ? 'null' : 'string');
+    const hasType = hasJsonResp(c);
+    const shapeName = shapeConsts.find(x => x[0] === c.id)?.[1];
+    const retType = hasType ? tsTypeName(c, names) : (isNoBodyStatus(c) ? 'null' : 'string');
     const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
     const am = argMapper(allKeys);
     const ca = k => camel(am.get(k));
@@ -583,15 +766,16 @@ export function genTypeScript(project) {
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
         }).join('/')
       : null;
+    const arg = shapeName ? shapeName : 'null';
     if (ppTemplate && qk.length) {
       L.push(`  const path = \`${ppTemplate}\`;`);
-      L.push(`  return request<${retType}>(\`\${path}?\${qs}\`, {`);
+      L.push(`  return request<${retType}>(\`\${path}?\${qs}\`, ${arg}, {`);
     } else if (qk.length) {
-      L.push(`  return request<${retType}>(\`${urlPath(c)}?\${qs}\`, {`);
+      L.push(`  return request<${retType}>(\`${urlPath(c)}?\${qs}\`, ${arg}, {`);
     } else if (ppTemplate) {
-      L.push(`  return request<${retType}>(\`${ppTemplate}\`, {`);
+      L.push(`  return request<${retType}>(\`${ppTemplate}\`, ${arg}, {`);
     } else {
-      L.push(`  return request<${retType}>(${JSON.stringify(urlPath(c))}, {`);
+      L.push(`  return request<${retType}>(${JSON.stringify(urlPath(c))}, ${arg}, {`);
     }
     L.push(`    method: ${JSON.stringify(c.method)},`);
     const hs = headersWithBodyType(c);
@@ -615,17 +799,21 @@ export function genTypeScript(project) {
   return [
     { name: 'api_client.ts', language: 'typescript', content: L.join('\n') },
     {
+      name: 'demo.ts', language: 'typescript', content: genTsDemo(calls, names),
+    },
+    {
       name: 'tsconfig.json', language: 'json', content: JSON.stringify({
         compilerOptions: {
           target: 'ES2022',
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
           lib: ['ES2022', 'DOM'],
+          types: ['node'],
           strict: true,
           noEmit: true,
           skipLibCheck: true,
         },
-        include: ['api_client.ts'],
+        include: ['api_client.ts', 'demo.ts'],
       }, null, 2),
     },
     {
@@ -634,13 +822,77 @@ export function genTypeScript(project) {
         version: '1.0.0',
         type: 'module',
         scripts: {
-          demo: 'tsx api_client.ts',
+          demo: 'tsx demo.ts',
           typecheck: 'tsc --noEmit',
         },
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
       }, null, 2),
     },
   ];
+}
+
+/** Demo ejecutable: invoca TODOS los endpoints y muestra el resultado. */
+function genTsDemo(calls, names) {
+  const L = [];
+  L.push('/**');
+  L.push(' * Demo de integración: llama a todos los endpoints del cliente generado');
+  L.push(' * y valida las respuestas en runtime (forma observada). Ejecutar:');
+  L.push(' *   npm install && npm run demo');
+  L.push(' */');
+  L.push('import {');
+  L.push('  ApiError,');
+  L.push('  ApiValidationError,');
+  calls.forEach(c => L.push(`  ${camel(names.get(c.id))},`));
+  L.push('} from "./api_client.js";');
+  L.push('');
+  L.push('async function main(): Promise<void> {');
+  L.push(`  const endpoints: Array<[string, () => Promise<unknown>]> = [`);
+  calls.forEach((c, i) => {
+    const fn = camel(names.get(c.id));
+    const pp = pathParams(c);
+    const qk = Object.keys(c.query || {});
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const am = argMapper([...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])]);
+    const ca = k => camel(am.get(k));
+    // llamada con valores explícitos = los observados (prueba de integración real)
+    const parts = [];
+    for (const k of qk) parts.push(`${ca(k)}: ${JSON.stringify(s(c.query[k]))}`);
+    for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
+    if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
+    const call = parts.length ? `${fn}({ ${parts.join(', ')} })` : `${fn}()`;
+    L.push(`  ["${c.method} ${urlPath(c)}", () => ${call}],`);
+  });
+  L.push('  ];');
+  L.push('  let ok = 0;');
+  L.push('  let fail = 0;');
+  L.push('  for (const [label, invoke] of endpoints) {');
+  L.push('    try {');
+  L.push('      const data = await invoke();');
+  L.push('      const resumen = data === null ? "204/304 → null" : JSON.stringify(data).slice(0, 120);');
+  L.push('      console.log(`OK   ${label} → ${resumen}`);');
+  L.push('      ok++;');
+  L.push('    } catch (e) {');
+  L.push('      if (e instanceof ApiError) {');
+  L.push('        console.error(`FAIL ${label} → HTTP ${e.status}: ${e.body.slice(0, 120)}`);');
+  L.push('      } else if (e instanceof ApiValidationError) {');
+  L.push('        console.error(`FAIL ${label} → contrato: ${e.issues.slice(0, 2).join("; ")}`);');
+  L.push('      } else {');
+  L.push('        console.error(`FAIL ${label} → ${(e as Error).message}`);');
+  L.push('      }');
+  L.push('      fail++;');
+  L.push('    }');
+  L.push('  }');
+  L.push('  console.log(`\\n${ok} OK, ${fail} FAIL de ${endpoints.length} endpoints`);');
+  L.push('  if (fail > 0) throw new Error(`${fail} endpoint(s) fallaron`);');
+  L.push('}');
+  L.push('');
+  L.push('main().catch((e) => {');
+  L.push('  console.error("Error fatal del demo:", e);');
+  L.push('  throw e;');
+  L.push('});');
+  L.push('');
+  return L.join('\n');
 }
 
 /* ------------------------------------------------------------------ */

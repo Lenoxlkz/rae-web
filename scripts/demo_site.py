@@ -79,6 +79,54 @@ fetch('/api/users/42')
                 self._send(400, json.dumps({"error": "product_id and qty must be integers"}), "application/json")
                 return
             self._send(200, json.dumps({"ok": True, "added": body}), "application/json")
+        elif self.path.startswith("/api/mangas/"):
+            slug = self.path.rsplit("/", 1)[-1].split("?")[0]
+            payload = {"slug": slug, "title": "One Piece", "chapters": 1120, "status": None}
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/etag/"):
+            # 304 con If-None-Match: el caso difícil del orden de comprobaciones
+            # (304 no es "ok" para fetch pero es una respuesta sin cuerpo válida)
+            etag = '"v1"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("ETag", etag)
+                body = json.dumps({"version": 1, "label": "datos estables"})
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+        else:
+            self._send(404, json.dumps({"error": "not found"}), "application/json")
+        if self.path == "/api/views":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else b""
+            try:
+                data = json.loads(body) if body else {}
+            except ValueError:
+                self._send(400, json.dumps({"error": "invalid json"}), "application/json")
+                return
+            if "slug" not in data:
+                self._send(400, json.dumps({"error": "slug required"}), "application/json")
+                return
+            # 204: registrado sin contenido de respuesta
+            self.send_response(204)
+            self.end_headers()
+        elif self.path == "/api/cart/add":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else b""
+            try:
+                data = json.loads(body) if body else {}
+            except ValueError:
+                self._send(400, json.dumps({"error": "invalid json"}), "application/json")
+                return
+            if not isinstance(data.get("product_id"), int) or not isinstance(data.get("qty"), int):
+                self._send(400, json.dumps({"error": "product_id and qty must be integers"}), "application/json")
+                return
+            self._send(200, json.dumps({"ok": True, "added": data}), "application/json")
         else:
             self._send(404, json.dumps({"error": "not found"}), "application/json")
 

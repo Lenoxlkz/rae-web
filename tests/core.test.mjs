@@ -206,6 +206,7 @@ test('generador TypeScript: contrato de producción (tipos, 204, params, strict)
   const files = GENERATORS.typescript.gen(project);
   assert.ok(files.some(f => f.name === 'package.json'));
   assert.ok(files.some(f => f.name === 'tsconfig.json'));
+  assert.ok(files.some(f => f.name === 'demo.ts'));
   const code = files[0].content;
   assert.ok(code.includes('export async function'));
   // los errores del análisis: sin cast de Promise ni ApiResponse imprecisa
@@ -215,16 +216,27 @@ test('generador TypeScript: contrato de producción (tipos, 204, params, strict)
   assert.ok(code.includes('async function request<'));
   assert.ok(code.includes('await resp.json()'));
   assert.ok(code.includes('resp.status === 204'));
+  // validación runtime: los as T van precedidos de validate()
+  assert.ok(code.includes('function validate('));
+  assert.ok(code.includes('class ApiValidationError'));
+  assert.ok(code.includes('validate(data, shape, "$", issues)'));
+  // 304 se comprueba ANTES de !resp.ok (si no, lanzaría ApiError)
+  assert.ok(code.indexOf('resp.status === 304') < code.indexOf('if (!resp.ok)'));
   // errores con estado, ruta y cuerpo
   assert.ok(code.includes('class ApiError'));
   // query como parámetro con valor por defecto observado
   assert.ok(code.includes('URLSearchParams'));
   assert.ok(code.includes('limit = "5"'));
+  // URL base configurable
+  assert.ok(code.includes('export let BASE_URL'));
+  assert.ok(code.includes('export function setBaseUrl'));
   // tipos concretos por endpoint (inferidos de la respuesta observada)
   assert.ok(code.includes('GetV1ProductsResponse'));
+  // null observado NO se tipa como siempre-null
+  assert.ok(!/"[a-z]+": null[;,]/.test(code));
 });
 
-test('generador TypeScript: tipos por endpoint y 204 → null', () => {
+test('generador TypeScript: tipos por endpoint, 304→null y slugs de ruta', () => {
   const p = new Project({ name: 'T', calls: [
     new HttpCall({
       method: 'GET', url: 'https://a.dev/api/users/42',
@@ -232,8 +244,18 @@ test('generador TypeScript: tipos por endpoint y 204 → null', () => {
       responseBody: '{"id": "42", "name": "Ana", "active": true}',
     }),
     new HttpCall({
+      method: 'GET', url: 'https://a.dev/api/mangas/one-piece',
+      status: 200, mimeType: 'application/json',
+      responseBody: '{"slug": "one-piece", "title": "One Piece"}',
+    }),
+    new HttpCall({
+      method: 'GET', url: 'https://a.dev/api/v1/lang/es/mangas',
+      status: 200, mimeType: 'application/json',
+      responseBody: '{"data": []}',
+    }),
+    new HttpCall({
       method: 'POST', url: 'https://a.dev/api/views',
-      status: 204, mimeType: 'application/json',
+      status: 304, mimeType: 'application/json',
       requestBody: '{"slug": "x", "lang": "es"}', requestBodyType: 'json',
     }),
   ]});
@@ -242,11 +264,17 @@ test('generador TypeScript: tipos por endpoint y 204 → null', () => {
   // tipos inferidos de la respuesta real
   assert.ok(code.includes('export interface GetUsersResponse'));
   assert.ok(code.includes('"active": boolean'));
-  // 204 → Promise<null>, sin leer el cuerpo
+  // 304 → Promise<null>, sin leer el cuerpo
   assert.ok(code.includes('Promise<null>'));
   // segmento de ruta como parámetro con encode
   assert.ok(code.includes('userId'));
   assert.ok(code.includes('encodeURIComponent'));
+  // slug con guion (one-piece) es parámetro, no constante
+  assert.ok(code.includes('mangas = "one-piece"'));
+  // código de idioma tras /lang/ es parámetro
+  assert.ok(code.includes('lang = "es"'));
+  // los nombres de recurso NO se parametrizan
+  assert.ok(!code.includes('mangas = "mangas"'));
 });
 
 test('generador Go compila en estructura (package main, net/http)', () => {
@@ -345,6 +373,26 @@ test('genReadme: 204 documentado y sin advertencias de credenciales inexistentes
   const md = genReadme(p, 'typescript')[0].content;
   assert.ok(md.includes('204'));
   assert.ok(!md.includes('incrustadas'), 'no debe advertir credenciales que no existen');
+});
+
+test('demo.ts/demo.mjs generados invocan todos los endpoints (no solo exportan)', () => {
+  const ts = GENERATORS.typescript.gen(project);
+  const demoTs = ts.find(f => f.name === 'demo.ts').content;
+  assert.ok(demoTs.includes('await invoke()'), 'el demo debe llamar a las funciones');
+  assert.ok(demoTs.includes('getV1Products'), 'el demo importa las funciones del cliente');
+  assert.ok(demoTs.includes('FAIL'), 'el demo reporta fallos');
+  const js = GENERATORS.javascript.gen(project);
+  const demoJs = js.find(f => f.name === 'demo.mjs').content;
+  assert.ok(demoJs.includes('await invoke()'));
+  assert.ok(demoJs.includes('getV1Products'));
+});
+
+test('generador JavaScript: 304 antes que !resp.ok y setBaseUrl', () => {
+  const code = GENERATORS.javascript.gen(project)[0].content;
+  assert.ok(code.indexOf('resp.status === 304') < code.indexOf('if (!resp.ok)'),
+    '304 debe comprobarse antes de lanzar el error');
+  assert.ok(code.includes('export function setBaseUrl'));
+  assert.ok(code.includes('export let BASE_URL'));
 });
 
 test('genBundle empaqueta todo', () => {
