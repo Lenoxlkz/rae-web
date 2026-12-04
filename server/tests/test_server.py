@@ -159,10 +159,11 @@ def test_live_streaming_calls_visible_before_done():
     assert s.calls_count if hasattr(s, "calls_count") else True
     assert len(s.calls) == 1
     assert s.calls[0]["url"] == "https://example.com/api/1"
-    # deduplicado por URL
+    # SIN dedupe por URL: los reintentos del challenge de Cloudflare (misma
+    # URL repetida) deben verse como llamadas separadas en la captura.
     live.add({"id": "b", "method": "GET", "url": "https://example.com/api/1",
               "status": None})
-    assert len(live.snapshot()) == 1
+    assert len(live.snapshot()) == 2
     # tope de max_calls
     for i in range(15):
         live.add({"id": f"c{i}", "method": "GET",

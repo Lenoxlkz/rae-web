@@ -131,13 +131,11 @@ class _LiveCalls:
         self._lock = threading.Lock()
         self._max = max_calls
         self._items: list[dict[str, Any]] = []
-        self._seen: set[str] = set()
 
     def add(self, call: dict[str, Any]) -> None:
         with self._lock:
-            if len(self._items) >= self._max or call["url"] in self._seen:
+            if len(self._items) >= self._max:
                 return
-            self._seen.add(call["url"])
             self._items.append(call)
             self._session.calls = list(self._items)  # snapshot visible al instante
 
@@ -333,10 +331,12 @@ def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
             def on_request(req):
                 call = _record_call(live, req)
                 if call:
-                    pending[req.url] = call
+                    # clave por identidad del Request: la URL colisiona con
+                    # redirecciones (307->misma URL) y navegaciones repetidas
+                    pending[id(req)] = call
 
             def on_response(resp):
-                _fill_response(pending.pop(resp.url, None), resp)
+                _fill_response(pending.pop(id(resp.request), None), resp)
 
             page.on("request", on_request)
             page.on("response", on_response)
@@ -466,10 +466,10 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
             def on_request(req):
                 call = _record_call(live, req)
                 if call:
-                    pending[req.url] = call
+                    pending[id(req)] = call
 
             def on_response(resp):
-                _fill_response(pending.pop(resp.url, None), resp)
+                _fill_response(pending.pop(id(resp.request), None), resp)
 
             page.on("request", on_request)
             page.on("response", on_response)
@@ -480,6 +480,10 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
                 pass  # el challenge puede tardar; seguimos con el stream
 
             session.status = "live"
+
+            # sesión CDP para capturar frames: Page.captureScreenshot es
+            # inmediato (page.screenshot con timeout fallaba en el challenge)
+            cdp = page.context.new_cdp_session(page)
 
             deadline = time.time() + INTERACTIVE_MAX_S
             idle_limit = max(wait_ms / 1000.0, 6.0)
@@ -503,16 +507,21 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
                     idle = now - (session.last_user_activity or doc_since)
                     if idle > idle_limit:
                         break
-                # frame del navegador para el cliente (si toca y hay cliente)
+                # frame del navegador para el cliente (si toca y hay sitio)
                 if now >= next_frame and session.frames.qsize() < 2:
                     try:
-                        png = page.screenshot(type="jpeg", quality=55, timeout=2000)
-                        session.frames.put_nowait(png)
+                        shot = cdp.send("Page.captureScreenshot",
+                                        {"format": "jpeg", "quality": 55})
+                        session.frames.put_nowait(base64.b64decode(shot["data"]))
                     except Exception:
                         pass
                     next_frame = now + FRAME_EVERY
                 time.sleep(0.15)
 
+            try:
+                cdp.detach()
+            except Exception:
+                pass
             try:
                 page.content()
             except Exception:
@@ -538,13 +547,17 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
 
 
 def _doc_ok(session: Session) -> bool:
-    """True si el documento principal ya llegó con estado 2xx/3xx."""
+    """True si el documento principal ya llegó con estado 2xx.
+
+    OJO: un 307/403 (challenge de Cloudflare) NO cuenta como éxito: la
+    sesión interactiva debe seguir viva para que el usuario pase el muro.
+    """
     from urllib.parse import urlparse
     target = urlparse(session.url).hostname or ""
     for c in session.calls:
         u = urlparse(c["url"])
         if (u.hostname or "") == target and u.path in ("", "/") \
-                and c.get("status") and c["status"] < 400:
+                and isinstance(c.get("status"), int) and 200 <= c["status"] < 300:
             return True
     return False
 
