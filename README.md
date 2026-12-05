@@ -189,7 +189,7 @@ El resumen en 6 líneas (la guía completa con cada clic está en [docs/DEPLOY.m
 Todo lo que se afirma arriba está verificado automáticamente (136 checks en verde tras la auditoría integral de 2026-12-05, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
 
 ```bash
-node --test tests/core.test.mjs              # 69 pruebas del core (parsers, generadores, consolidación, ZIP, fixes R3+R4+R5)
+node --test tests/core.test.mjs              # 71 pruebas del core (parsers, generadores, consolidación, ZIP, fixes R3–R6)
 cd server && python -m pytest tests/ -q      # 37 pruebas del servidor (API, SSRF IPv6, WS+token, HAR)
 python scripts/e2e_ui.py                     # E2E móvil 375 px (16 checks, saca capturas)
 python scripts/e2e_server.py                 # E2E con Obscura real (12 checks)

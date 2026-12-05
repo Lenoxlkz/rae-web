@@ -430,6 +430,15 @@ export function genJavaScript(project) {
   L.push('// con createApiClient(). Respuestas JSON validadas en runtime.');
   L.push('');
   // ---- errores tipados ----
+  L.push('/** Escritura bloqueada por la guarda: se lanza ANTES de tocar la red (no hubo fetch). */');
+  L.push('export class ApiWriteGuardError extends Error {');
+  L.push('  constructor(operation, hint) {');
+  L.push('    super(`Escritura bloqueada: ${operation}. ${hint}`);');
+  L.push('    this.name = "ApiWriteGuardError";');
+  L.push('    this.operation = operation;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
   L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
   L.push('export class ApiError extends Error {');
   L.push('  constructor(status, path, body, requestId = null) {');
@@ -554,11 +563,16 @@ export function genJavaScript(project) {
   L.push('    }');
   L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
   L.push('    this.timeoutMs = opts.timeoutMs ?? 10000;');
+  L.push('    this.confirmWrites = opts.confirmWrites === true;');
   L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
   L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
   L.push('  }');
   L.push('');
   L.push('  async request(method, path, shape, init = {}) {');
+  L.push('    // guarda de escrituras: ANTES de construir la URL o tocar la red');
+  L.push('    if (!this.confirmWrites && !["GET", "HEAD"].includes(method)) {');
+  L.push('      throw new ApiWriteGuardError(`${method} ${path}`, "confirmWrites no está activado: usa createApiClient({ confirmWrites: true }) o setConfirmWrites(true), y asegúrate de apuntar a staging");');
+  L.push('    }');
   L.push('    const RETRYABLE = new Set([429, 502, 503, 504]);');
   L.push('    const MAX_ERROR_BODY = 2048;');
   L.push('    const url = new URL(path, this.baseUrl + "/");');
@@ -742,9 +756,16 @@ export function genJavaScript(project) {
   L.push('// Cliente por defecto resuelto EN CADA LLAMADA: setBaseUrl() surte efecto');
   L.push('let cachedDefault = null;');
   L.push('let cachedDefaultUrl = null;');
+  L.push('export let CONFIRM_WRITES = false;');
+  L.push('');
+  L.push('/** Activa/desactiva las escrituras para las funciones exportadas (mismo mecanismo que setBaseUrl). */');
+  L.push('export function setConfirmWrites(on) {');
+  L.push('  CONFIRM_WRITES = on === true;');
+  L.push('}');
+  L.push('');
   L.push('function defaultClient() {');
-  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL) {');
-  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL });');
+  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL || cachedDefault.confirmWrites !== CONFIRM_WRITES) {');
+  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL, confirmWrites: CONFIRM_WRITES });');
   L.push('    cachedDefaultUrl = BASE_URL;');
   L.push('  }');
   L.push('  return cachedDefault;');
@@ -823,7 +844,7 @@ function genJsDemo(opMeta) {
   L.push('// Smoke test del cliente generado.');
   L.push('// Por defecto SOLO LECTURA (sin POST/PUT/DELETE). Usa --write para incluir escrituras.');
   L.push('import process from "node:process";');
-  L.push(`import { setBaseUrl, ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
+  L.push(`import { setBaseUrl, setConfirmWrites, ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
   L.push('// --yes solo con confirmación de entorno: evita mutar producción por accidente');
@@ -876,6 +897,9 @@ function genJsDemo(opMeta) {
   L.push('        process.exit(1);');
   L.push('      }');
   L.push('    }');
+  L.push('    // escrituras confirmadas: activar la guarda del cliente (las');
+  L.push('    // funciones exportadas rechazan POST/PUT/PATCH/DELETE sin esto)');
+  L.push('    setConfirmWrites(true);');
   L.push('    plan = [...plan, ...writes];');
   L.push('  }');
   L.push('  let ok = 0;');
@@ -1461,6 +1485,8 @@ export function genTypeScript(project) {
   L.push('export interface ApiClientOptions {');
   L.push('  /** URL base absoluta (http/https). Se valida al crear la instancia. */');
   L.push('  baseUrl: string;');
+  L.push('  /** Confirmar escrituras: sin true, todo POST/PUT/PATCH/DELETE lanza ApiWriteGuardError ANTES de tocar la red (def. false). */');
+  L.push('  confirmWrites?: boolean;');
   L.push('  /** Timeout por petición en ms, incluida la LECTURA del cuerpo (def. 10000). 0 lo desactiva. */');
   L.push('  timeoutMs?: number;');
   L.push('  /** Reintentos máximos para GET/HEAD ante 429/502/503/504 (0–3, def. 1). */');
@@ -1472,6 +1498,17 @@ export function genTypeScript(project) {
   L.push('}');
   L.push('');
   // ---- errores ----
+  L.push('/** Escritura bloqueada por la guarda: se lanza ANTES de tocar la red (no hubo fetch). */');
+  L.push('export class ApiWriteGuardError extends Error {');
+  L.push('  constructor(');
+  L.push('    public readonly operation: string,');
+  L.push('    hint: string,');
+  L.push('  ) {');
+  L.push('    super(`Escritura bloqueada: ${operation}. ${hint}`);');
+  L.push('    this.name = "ApiWriteGuardError";');
+  L.push('  }');
+  L.push('}');
+  L.push('');
   L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
   L.push('export class ApiError extends Error {');
   L.push('  constructor(');
@@ -1590,6 +1627,8 @@ export function genTypeScript(project) {
   L.push(' */');
   L.push('export class ApiClient {');
   L.push('  readonly baseUrl: string;');
+  L.push('  /** Confirmación de escrituras: false por defecto; los POST/PUT/PATCH/DELETE lanzan antes de tocar la red. */');
+  L.push('  confirmWrites: boolean;');
   L.push('  private readonly timeoutMs: number;');
   L.push('  private readonly retries: number;');
   L.push('  private readonly doFetch: typeof fetch;');
@@ -1604,6 +1643,7 @@ export function genTypeScript(project) {
   L.push('    }');
   L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
   L.push('    this.timeoutMs = opts.timeoutMs ?? 10_000;');
+  L.push('    this.confirmWrites = opts.confirmWrites === true;');
   L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
   L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
   L.push('  }');
@@ -1615,6 +1655,10 @@ export function genTypeScript(project) {
   L.push('    shape: Shape,');
   L.push('    init: RequestInit & { query?: Record<string, string | null> } = {},');
   L.push('  ): Promise<T> {');
+  L.push('    // guarda de escrituras: ANTES de construir la URL o tocar la red');
+  L.push('    if (!this.confirmWrites && !["GET", "HEAD"].includes(method)) {');
+  L.push('      throw new ApiWriteGuardError(`${method} ${path}`, "confirmWrites no está activado: usa createApiClient({ confirmWrites: true }) o setConfirmWrites(true), y asegúrate de apuntar a staging");');
+  L.push('    }');
   L.push('    const url = new URL(path, this.baseUrl + "/");');
   L.push('    // L-6: null = "no enviar esta clave" (default de variante sin esa query)');
   L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) if (v !== null && v !== undefined) url.searchParams.set(k, v);');
@@ -1762,13 +1806,21 @@ export function genTypeScript(project) {
   L.push('  BASE_URL = u.toString().replace(/\\/$/, "");');
   L.push('}');
   L.push('');
-  L.push('// El cliente por defecto se resuelve EN CADA LLAMADA: setBaseUrl()');
-  L.push('// sigue funcionando para las funciones exportadas (no se congela al importar).');
+  L.push('// El cliente por defecto se resuelve EN CADA LLAMADA: setBaseUrl() y');
+  L.push('// setConfirmWrites() siguen funcionando para las funciones exportadas');
+  L.push('// (no se congelan al importar).');
   L.push('let cachedDefault: ApiClient | null = null;');
   L.push('let cachedDefaultUrl: string | null = null;');
+  L.push('export let CONFIRM_WRITES = false;');
+  L.push('');
+  L.push('/** Activa/desactiva las escrituras para las funciones exportadas (mismo mecanismo que setBaseUrl). */');
+  L.push('export function setConfirmWrites(on: boolean): void {');
+  L.push('  CONFIRM_WRITES = on === true;');
+  L.push('}');
+  L.push('');
   L.push('function defaultClient(): ApiClient {');
-  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL) {');
-  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL });');
+  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL || cachedDefault.confirmWrites !== CONFIRM_WRITES) {');
+  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL, confirmWrites: CONFIRM_WRITES });');
   L.push('    cachedDefaultUrl = BASE_URL;');
   L.push('  }');
   L.push('  return cachedDefault;');
@@ -1832,8 +1884,9 @@ export function genTypeScript(project) {
           demo: 'tsx demo.ts',
           'demo:write': 'tsx demo.ts --write',
           typecheck: 'tsc --noEmit',
-          // suite de comportamiento: compila la suite a JS y la corre con node --test
-          test: 'tsc client_behavior.test.ts --outDir dist --target ES2022 --module NodeNext --moduleResolution NodeNext --types node && node --test dist/client_behavior.test.js',
+          // suite de comportamiento vía tsx: sin conflicto tsc-archivo-vs-tsconfig
+          // (TS5112 en TS 6) ni flags de entorno; typecheck aparte con npm run typecheck
+          test: 'tsx --test client_behavior.test.ts',
           'check:fixtures': 'tsx check_fixture.ts',
         },
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
@@ -1869,6 +1922,7 @@ function genTsDemo(opMeta, host) {
   L.push('  ApiTimeoutError,');
   L.push('  ApiValidationError,');
   L.push('  setBaseUrl,');
+  L.push('  setConfirmWrites,');
   L.push(`  ${fns.join(', ')},`);
   L.push('} from "./api_client.js";');
   L.push('');
@@ -1946,6 +2000,9 @@ function genTsDemo(opMeta, host) {
   L.push('        process.exit(1);');
   L.push('      }');
   L.push('    }');
+  L.push('    // escrituras confirmadas: activar la guarda del cliente (las');
+  L.push('    // funciones exportadas rechazan POST/PUT/PATCH/DELETE sin esto)');
+  L.push('    setConfirmWrites(true);');
   L.push('    plan = [...plan, ...writes];');
   L.push('  }');
   L.push('  let ok = 0;');
@@ -2565,13 +2622,101 @@ export function genReadme(project, langId) {
   L.push('');
   L.push(`Generado con **rae-web** (modo manual) en ${g.label}.`);
   L.push('');
-  L.push('## Endpoints');
+  // tabla por OPERACIÓN consolidada (no por llamada capturada): la API real
+  // que este cliente expone. El historial de captura completa va al anexo.
+  const ops = operations(calls);
+  const ctx0 = fixedSegments(calls);
+  L.push('## Operaciones');
   L.push('');
-  L.push('| # | Método | Ruta | Estado | Parámetros configurables |');
-  L.push('|---|--------|------|--------|---------------------------|');
-  calls.forEach((c, i) => {
-    L.push(`| ${i + 1} | ${c.method} | ${urlPath(c)}${qsLiteral(c) ? qsLiteral(c).slice(0, 30) + '…' : ''} | ${c.status ?? '?'} | ${paramSummary(c)} |`);
+  L.push(`Este cliente expone **${ops.length} operaciones** (funciones exportadas y métodos de \`ApiClient\`), consolidadas desde las ${calls.length} llamadas capturadas. Las que comparten método y plantilla de ruta se unen en una sola función con la unión de sus parámetros.`);
+  L.push('');
+  L.push('| # | Función | Método | Ruta | Llamadas | Parámetros |');
+  L.push('|---|---------|--------|------|----------|------------|');
+  ops.forEach((o, i) => {
+    const [method, tpl] = o.key.split(' ');
+    const first = o.group[0];
+    const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
+    const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
+      .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
+    const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
+    const fn = camel(safeName(withMarker || fnName(first)));
+    const pp = pathParams(first).filter(p => !ctx0.fixedTails.has(p.value));
+    const qk = [...new Set(o.group.flatMap(c => Object.keys(c.query || {})))];
+    const bodyJson = first.requestBody ? tryParseJson(first.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const am = argMapper([...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])]);
+    const ca = k => camel(am.get(k));
+    const params = [...qk.map(ca), ...pp.map(p => ca(p.name)), ...(flatBody ? Object.keys(flatBody).map(ca) : [])];
+    L.push(`| ${i + 1} | \`${fn}\` | ${method} | \`${tpl}\` | ${o.group.length} | ${params.length ? params.map(x => `\`${x}\``).join(', ') : '—'} |`);
   });
+  L.push('');
+  L.push('### Ejemplo');
+  L.push('');
+  // ejemplo con funciones REALES del proyecto (primera GET; si no hay GET,
+  // la primera operación) — nunca nombres de otro lenguaje o proyecto
+  const exOps = ops.filter(o => o.key.startsWith('GET'));
+  const exMain = exOps[0] || ops[0];
+  const exWithParam = exOps.find(o => /\{.+\}/.test(o.key));
+  const exFnName = (o) => {
+    if (!o) return null;
+    const [method, tpl] = o.key.split(' ');
+    const first = o.group[0];
+    const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
+    const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
+      .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
+    const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
+    return camel(safeName(withMarker || fnName(first)));
+  };
+  const exMainFn = exFnName(exMain);
+  const exParamFn = exFnName(exWithParam);
+  const exParamName = exWithParam ? camel(exWithParam.key.split(' ')[1].split('/').find(seg => /^\{.+\}$/.test(seg)).slice(1, -1)) : '';
+  // valor observado real para el ejemplo (si la función tiene parámetro de ruta)
+  const exObservedVal = (o) => {
+    if (!o) return null;
+    const tpl = o.key.split(' ')[1];
+    const segs = tpl.split('/');
+    const markerIdx = segs.findIndex(seg => /^\{.+\}$/.test(seg));
+    if (markerIdx < 0) return null;
+    const seen = new Set();
+    for (const g of o.group) {
+      const val = decodeURIComponent(urlPath(g).split('/')[markerIdx] || '');
+      if (val && !seen.has(val)) { seen.add(val); if (seen.size === 2) return val; } // el 2.º valor: no el más repetido
+    }
+    return [...seen][0] ?? null;
+  };
+  const mainHasParam = /\{.+\}/.test(exMain.key);
+  const exVal = exObservedVal(exMain) || 'valor';
+  if (langId === 'typescript' || langId === 'javascript') {
+    L.push('```' + (langId === 'typescript' ? 'ts' : 'js'));
+    L.push(`import { ${exMainFn}${exParamFn && exParamFn !== exMainFn ? ', ' + exParamFn : ''} } from "./api_client.${langId === 'typescript' ? 'js' : 'mjs'}";`);
+    L.push('');
+    if (mainHasParam) {
+      L.push(`// con el valor por defecto observado y con otro slug:`);
+      L.push(`const porDefecto = await ${exMainFn}();`);
+      L.push(`const otro = await ${exMainFn}({ ${exParamName || (exMainFn === exParamFn ? exParamName : '')}: ${JSON.stringify(exVal)} });`);
+    } else {
+      L.push(`const lista = await ${exMainFn}();`);
+      if (exParamFn && exParamFn !== exMainFn) {
+        L.push(`const detalle = await ${exParamFn}({ ${exParamName}: ${JSON.stringify(exVal)} });`);
+      }
+    }
+    L.push('```');
+  } else if (langId === 'python') {
+    L.push('```python');
+    L.push(`from api_client import ${exMainFn}`);
+    L.push('');
+    L.push(`lista = ${exMainFn}()`);
+    if (exParamFn && exParamFn !== exMainFn) {
+      L.push(`detalle = ${exParamFn}(${exParamName}="valor")`);
+    }
+    L.push('```');
+  } else {
+    L.push('```bash');
+    L.push(`# ${exMainFn}: ${exMain.key}`);
+    L.push('```');
+  }
+  L.push('');
+  L.push('Los valores observados en la captura van como **valores por defecto** de cada función: sobrescríbelos al llamar.');
   L.push('');
   L.push('## Autenticación detectada');
   L.push('');
@@ -2594,7 +2739,8 @@ export function genReadme(project, langId) {
   }
   const noBody = calls.filter(isNoBodyStatus);
   if (noBody.length) {
-    L.push(`- Los endpoints con estado **${noBody.map(c => c.status).join(', ')}** responden sin cuerpo: la función devuelve \`None\`/\`null\` sin intentar leer la respuesta.`);
+    const noneWord = { python: '\`None\`', typescript: '\`null\`', javascript: '\`null\`' }[langId] || 'valor vacío';
+    L.push(`- Los endpoints con estado **${[...new Set(noBody.map(c => c.status))].join(', ')}** responden sin cuerpo: la función devuelve ${noneWord} sin intentar leer la respuesta.`);
   }
   if (anyAuth) {
     L.push('- Las credenciales detectadas viajan incrustadas en el código (convención rae: cero configuración). Si expiran, vuelve a capturar el tráfico y regenera.');
@@ -2608,7 +2754,9 @@ export function genReadme(project, langId) {
     L.push('Los campos que en el tráfico capturado llegaron SIEMPRE como `null` (p. ej. `author`, `volume`) se tipan `unknown`: su tipo real no se pudo inferir. Antes de usarlos en tu código:');
     L.push('');
     L.push('1. Guarda respuestas reales en staging: `curl -s URL > fixtures/op.json`.');
-    L.push('2. Valídalas contra el contrato: `npx tsx check_fixture.ts fixtures/*.json` (o `node check_fixture.mjs fixtures/*.json`).');
+    L.push(langId === 'javascript'
+      ? '2. Valídalas contra el contrato: `node check_fixture.mjs fixtures/*.json`.'
+      : '2. Valídalas contra el contrato: `npx tsx check_fixture.ts fixtures/*.json`.');
     L.push('3. Los `unknown` que lleguen CON valor se reportan como WARN: recaptura el tráfico para tiparlos.');
     L.push('4. En CI, usa `--strict-unknown` para convertir esos WARN en FAIL.');
     L.push('');
@@ -2636,6 +2784,17 @@ export function genReadme(project, langId) {
     L.push('- [ ] `check_fixture` con fixtures REALES de staging en verde');
     L.push('- [ ] Smoke test de solo lectura en staging (`RAE_BASE_URL=… npm run demo`)');
     L.push('- [ ] Escrituras probadas solo con datos de prueba');
+    L.push('');
+    // anexo: historial COMPLETO de captura (las N llamadas originales)
+    L.push('## Anexo: llamadas capturadas');
+    L.push('');
+    L.push(`Las ${calls.length} llamadas del tráfico original que dieron lugar a las ${ops.length} operaciones. Es el historial de captura, no la API final: rutas con slug fijo (p. ej. un manga concreto) ya están consolidadas en la operación parametrizada correspondiente.`);
+    L.push('');
+    L.push('| # | Método | Ruta | Estado | Parámetros |');
+    L.push('|---|--------|------|--------|------------|');
+    calls.forEach((c, i) => {
+      L.push(`| ${i + 1} | ${c.method} | ${urlPath(c)}${qsLiteral(c) ? qsLiteral(c).slice(0, 30) + '…' : ''} | ${c.status ?? '?'} | ${paramSummary(c)} |`);
+    });
     L.push('');
   }
   return [{ name: 'README.md', language: 'markdown', content: L.join('\n') }];

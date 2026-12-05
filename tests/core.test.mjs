@@ -928,7 +928,8 @@ test('R4-1: bundle TS incluye check_fixture.ts + client_behavior.test.ts + expor
   assert.ok(api.includes('export type Shape'), 'Shape exportado');
   assert.ok(/export const SHAPE_\w+: Shape/.test(api), 'SHAPE_* exportadas');
   const pkg = JSON.parse(files.find(f => f.name === 'package.json').content);
-  assert.ok(pkg.scripts.test && pkg.scripts.test.includes('node --test'), 'npm test definido');
+  // npm test vía tsx --test: tsc archivo+tsconfig ya no se permite (TS5112 en TS 6)
+  assert.ok(pkg.scripts.test && pkg.scripts.test.includes('tsx --test'), 'npm test definido vía tsx');
   assert.ok(pkg.scripts['check:fixtures'], 'npm run check:fixtures definido');
   const tsconfig = JSON.parse(files.find(f => f.name === 'tsconfig.json').content);
   assert.ok(tsconfig.include.includes('check_fixture.ts') && tsconfig.include.includes('client_behavior.test.ts'), 'tsconfig incluye las herramientas');
@@ -1086,4 +1087,85 @@ test('R5-5: README documenta producción por defecto + RAE_BASE_URL', () => {
   assert.ok(r.includes('**producción** (`https://tmo.dev`)'), 'host de producción visible');
   assert.ok(r.includes('RAE_BASE_URL'), 'documenta RAE_BASE_URL');
   assert.ok(r.includes('setBaseUrl'), 'documenta setBaseUrl');
+});
+
+
+/* -------- Revisión 6: guarda de escrituras (confirmWrites) -------- */
+
+test('R6-1: guarda de escrituras — POST sin confirmar lanza error propio ANTES de fetch; confirmado pasa', async () => {
+  const mk = () => new HttpCall({
+    method: 'POST', url: 'https://a.dev/api/views', status: 204,
+    requestBody: JSON.stringify({ type: 'manga', slug: 'x' }), mimeType: 'application/json',
+  });
+  const p = new Project({ name: 'T', calls: [mk(), mk()] });
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  const demo = files.find(f => f.name === 'demo.ts').content;
+  // cliente: error propio, flag default false, setConfirmWrites global
+  assert.ok(api.includes('class ApiWriteGuardError'), 'error propio ApiWriteGuardError');
+  assert.ok(api.includes('confirmWrites: boolean;'), 'campo confirmWrites en la clase');
+  assert.ok(api.includes('confirmWrites?: boolean;'), 'opción confirmWrites en ApiClientOptions');
+  assert.ok(api.includes('export function setConfirmWrites'), 'setConfirmWrites exportada');
+  const guardPos = api.indexOf('guarda de escrituras');
+  const fetchPos = api.indexOf('this.doFetch(url');
+  assert.ok(guardPos > 0 && fetchPos > guardPos, 'la guarda se evalúa ANTES del fetch');
+  // demo: activa la guarda solo tras la confirmación
+  const confirmPos = demo.indexOf('setConfirmWrites(true)');
+  const planPos = demo.indexOf('plan = [...plan, ...writes]');
+  assert.ok(confirmPos > 0 && planPos > confirmPos, 'el demo activa setConfirmWrites(true) al confirmar');
+  // suite: 2 tests de la guarda
+  const suite = files.find(f => f.name === 'client_behavior.test.ts').content;
+  assert.ok(/guarda de escrituras: POST sin confirmar/.test(suite), 'test: POST sin confirmar no llama fetch');
+  assert.ok(/guarda de escrituras: con confirmWrites: true/.test(suite), 'test: POST confirmado se ejecuta');
+  // runtime: compilar y comprobar el comportamiento real
+  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync('/tmp/rae-r6-');
+  for (const f of files.filter(f => f.name.endsWith('.ts'))) writeFileSync(join(dir, f.name), f.content);
+  const tsc = '/tmp/tstypes/node_modules/.bin/tsc';
+  const r1 = spawnSync(tsc, [join(dir, 'api_client.ts'), '--outDir', join(dir, 'dist'),
+    '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    '--lib', 'ES2022,DOM', '--types', 'node', '--typeRoots', '/tmp/tstypes/node_modules/@types'],
+    { encoding: 'utf-8' });
+  assert.equal(r1.status, 0, 'tsc del cliente: ' + r1.stdout);
+  const runner = `
+import { createApiClient, ApiWriteGuardError } from './api_client.js';
+let calls = 0;
+const fetchImpl = async () => { calls++; return new Response(null, { status: 204 }); };
+const api = createApiClient({ baseUrl: 'http://t.test', fetchImpl });
+try {
+  await api.postApiViews({ type: 'manga', slug: 'x' });
+  console.log('bloqueo:FAIL (no lanzó)');
+} catch (e) {
+  console.log('bloqueo:' + (e instanceof ApiWriteGuardError && calls === 0 ? 'OK' : 'FAIL ' + e.name + ' calls=' + calls));
+}
+const api2 = createApiClient({ baseUrl: 'http://t.test', fetchImpl, confirmWrites: true });
+const r = await api2.postApiViews({ type: 'manga', slug: 'x' });
+console.log('confirmado:' + (r === null && calls === 1 ? 'OK' : 'FAIL r=' + r + ' calls=' + calls));
+`;
+  writeFileSync(join(dir, 'dist', 'runner.mjs'), runner);
+  const r2 = spawnSync('node', [join(dir, 'dist', 'runner.mjs')], { encoding: 'utf-8', cwd: join(dir, 'dist') });
+  assert.ok(String(r2.stdout).includes('bloqueo:OK'), 'POST sin confirmar: ApiWriteGuardError sin fetch → ' + r2.stdout + r2.stderr);
+  assert.ok(String(r2.stdout).includes('confirmado:OK'), 'POST confirmado: llega a la red → ' + r2.stdout + r2.stderr);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R6-2: README lista operaciones consolidadas (no las 188 llamadas) y sin restos de otros lenguajes', () => {
+  const mk = (slug) => new HttpCall({
+    method: 'GET', url: `https://a.dev/api/mangas/${slug}`, status: 200,
+    mimeType: 'application/json',
+    responseBody: JSON.stringify({ data: { title: 'T', author: null } }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('one-piece'), mk('one-piece'), mk('nova'), mk('nova')] });
+  const readme = genReadme(p, 'typescript')[0].content;
+  // tabla de operaciones: UNA fila por función, no por llamada
+  assert.ok(readme.includes('## Operaciones'), 'sección Operaciones');
+  assert.ok(readme.includes('| 1 | \`getApiMangasByManga\` | GET | \`/api/mangas/{manga}\` | 4 |'), 'fila consolidada con conteo');
+  // la captura completa va al ANEXO
+  assert.ok(readme.includes('## Anexo: llamadas capturadas'), 'anexo de captura');
+  // sin restos que no aplican a TS
+  assert.ok(!readme.includes('check_fixture.mjs'), 'no cita check_fixture.mjs en TS');
+  assert.ok(!readme.includes('None'), 'sin None de Python');
+  // ejemplo con funciones y valores reales del proyecto
+  assert.ok(/getApiMangasByManga\(\{ manga: "(nova|one-piece)" \}\)/.test(readme), 'ejemplo con función y slug observado');
 });

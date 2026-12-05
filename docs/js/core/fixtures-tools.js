@@ -152,13 +152,14 @@ function genBehaviorTestTs(opMeta) {
  *
  * Cubre: éxito JSON, cuerpo vacío (204), error HTTP tipado, timeout durante
  * la lectura del cuerpo, cancelación (AbortSignal), reintentos con backoff,
- * JSON malformado, y los campos unknown presente/ausente/null.
+ * JSON malformado, los campos unknown presente/ausente/null y la guarda de
+ * escrituras (POST sin confirmar no toca la red; confirmado sí).
  * Si un día se regenera el cliente con otro contrato, esta suite sigue
  * pasando: usa SHAPE reales importadas del propio cliente.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ApiClient, ApiError, ApiParseError, ApiTimeoutError, ApiValidationError, validate, ${shapeConst}, type Shape } from "./api_client.js";
+import { ApiClient, ApiError, ApiParseError, ApiTimeoutError, ApiValidationError, ApiWriteGuardError, validate, ${shapeConst}, type Shape } from "./api_client.js";
 
 // respuesta válida según el contrato real de ${sample ? sample.fn : '—'}: sirve
 // como canario de que el SHAPE exportado y el validador siguen casando.
@@ -231,7 +232,8 @@ test("reintentos: 502 → 200 en el 2.º intento con backoff (GET idempotente)",
 
 test("sin reintentos en POST (no idempotente) aunque sea 502", async () => {
   let calls = 0;
-  const api = mkClient(asFetch(async () => { calls++; return new Response("bad", { status: 502 }); }) as typeof fetch, { retries: 2 });
+  // confirmWrites: la guarda de escrituras bloquearía el POST antes de la red
+  const api = mkClient(asFetch(async () => { calls++; return new Response("bad", { status: 502 }); }) as typeof fetch, { retries: 2, confirmWrites: true });
   await assert.rejects(api.request("POST", "/api/x", null, { method: "POST", body: "{}" }), (e: unknown) => (e as ApiError).status === 502);
   assert.equal(calls, 1);
 });
@@ -284,6 +286,26 @@ test("requerido ausente → ApiValidationError (el validador sigue protegiendo)"
   const issues: string[] = [];
   validate(canary, shape, "$", issues);
   assert.ok(issues.length > 0, \`borrar \${firstKey} debe producir issues\`);
+});
+
+test("guarda de escrituras: POST sin confirmar lanza ApiWriteGuardError y NO llama a fetch", async () => {
+  let calls = 0;
+  const impl = asFetch(async () => { calls++; return okJson(CANARY ?? {}); }) as typeof fetch;
+  const api = mkClient(impl); // sin confirmWrites: false por defecto
+  await assert.rejects(
+    api.request("POST", "/api/x", null, { body: "{}" }),
+    (e: unknown) => e instanceof ApiWriteGuardError && /POST \\/api\\/x/.test(String((e as ApiWriteGuardError).operation)),
+  );
+  assert.equal(calls, 0, "la guarda se lanza ANTES de tocar la red: fetch no debe ejecutarse");
+});
+
+test("guarda de escrituras: con confirmWrites: true el POST se ejecuta", async () => {
+  let calls = 0;
+  const impl = asFetch(async () => { calls++; return new Response(null, { status: 204 }); }) as typeof fetch;
+  const api = mkClient(impl, { confirmWrites: true });
+  const out = await api.request<null>("POST", "/api/x", null, { body: "{}" });
+  assert.equal(out, null);
+  assert.equal(calls, 1, "con la confirmación activa el POST llega a la red");
 });
 `;
 }
