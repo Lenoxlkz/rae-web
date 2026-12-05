@@ -38,8 +38,10 @@ tokens y sesiones vivas. El diseño asume:
   `/stop`, `/har` y `DELETE` no exigen token (compatibilidad con la UI y los
   tests): quien conozca el sid puede leer la captura o parar la sesión,
   aunque no controlar el navegador.
-- **Recursos**: máx. 20 sesiones concurrentes (429 al superar), cuerpos
-  truncados a 64 KB, sesiones purgadas tras su ventana de vida.
+- **Recursos**: UNA captura activa a la vez (409 «Ya hay una captura en
+  curso» a la segunda), máximo 20 sesiones almacenadas (las terminadas más
+  antiguas se recortan), cuerpos truncados a 64 KB, sesiones purgadas tras
+  su ventana de vida.
 - **Navegador**: Obscura corre sin estado persistente por defecto; para el
   fallback Chromium se lanza headless con contexto limpio por sesión.
 - **CORS**: `*` para desarrollo. EN PRODUCCIÓN: cámbialo al origen de tu web
