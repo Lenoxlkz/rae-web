@@ -2718,6 +2718,49 @@ export function genReadme(project, langId) {
   L.push('');
   L.push('Los valores observados en la captura van como **valores por defecto** de cada función: sobrescríbelos al llamar.');
   L.push('');
+  // ---- escrituras y guarda (solo TS/JS, solo si hay operaciones de escritura) ----
+  if ((langId === 'typescript' || langId === 'javascript')) {
+    const writeOps = ops.filter(o => /^(POST|PUT|PATCH|DELETE) /.test(o.key));
+    if (writeOps.length) {
+      const writeFns = writeOps.map(o => `\`${exFnName(o)}\``).join(', ');
+      L.push('## Escrituras y guarda (`confirmWrites`)');
+      L.push('');
+      L.push(`Las operaciones de escritura (${writeFns}) **están bloqueadas por defecto**. Cualquier \`POST\`, \`PUT\`, \`PATCH\` o \`DELETE\` lanza \`ApiWriteGuardError\` **antes de construir la URL o tocar la red** (no se hace ningún \`fetch\`). Las lecturas (\`GET\`, \`HEAD\`) no se ven afectadas.`);
+      L.push('');
+      L.push('Hay dos formas de habilitarlas. Son **independientes** entre sí:');
+      L.push('');
+      L.push('| Forma | Alcance | Úsala para |');
+      L.push('|-------|---------|------------|');
+      L.push('| \`createApiClient({ baseUrl, confirmWrites: true })\` | **Solo esa instancia**. Las demás siguen bloqueadas | Apps y plugins (recomendada) |');
+      L.push('| \`setConfirmWrites(true)\` | **Todas las funciones exportadas** del proceso. No afecta a las instancias | Scripts simples y el demo |');
+      L.push('');
+      L.push('```' + (langId === 'typescript' ? 'ts' : 'js'));
+      const wfn = exFnName(writeOps[0]);
+      L.push('import { createApiClient, setConfirmWrites, ' + wfn + ', ApiWriteGuardError } from "./api_client.' + (langId === 'typescript' ? 'js' : 'mjs') + '";');
+      L.push('');
+      L.push('// Recomendado: instancia aislada');
+      L.push('const api = createApiClient({ baseUrl: "https://tu-staging", confirmWrites: true });');
+      const wp = writeOps[0].key.split(' ')[1].split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => camel(seg.slice(1, -1)))[0];
+      const wcall = wp ? `{ ${wp}: "mi-valor" }` : '{}';
+      L.push(`await api.${wfn}(${wcall});`);
+      L.push('');
+      L.push('// Alternativa global (afecta a todas las funciones exportadas)');
+      L.push('setConfirmWrites(true);');
+      L.push(`await ${wfn}(${wcall});`);
+      L.push('setConfirmWrites(false); // vuelve a bloquear');
+      L.push('');
+      L.push('// Sin confirmar:');
+      L.push(`try { await ${wfn}(${wcall}); } catch (e) { if (e instanceof ApiWriteGuardError) console.error(e.operation); }`);
+      L.push('```');
+      L.push('');
+      L.push('Notas:');
+      L.push('');
+      L.push('- Es un cambio incompatible respecto a versiones anteriores: si tu código ya llamaba a las escrituras, ahora lanza \`ApiWriteGuardError\` hasta que actives una de las dos formas.');
+      L.push('- Habilitar una instancia **no** habilita el flag global, y activar el flag global **no** habilita instancias creadas sin \`confirmWrites\`.');
+      L.push('- Registrar vistas o enviar reportes **no son operaciones inocuas**: apunta a staging o a datos de prueba.');
+      L.push('');
+    }
+  }
   L.push('## Autenticación detectada');
   L.push('');
   let anyAuth = false;
@@ -2733,7 +2776,15 @@ export function genReadme(project, langId) {
   L.push('## Notas');
   L.push('');
   if (langId === 'python' || langId === 'javascript' || langId === 'typescript') {
-    L.push('- Los valores observados (query, segmentos de ruta y cuerpo) van como **valores por defecto** de cada función: sobrescríbelos al llamar (p. ej. `get_v1_products(limit="10")`).');
+    // ejemplo con función y parámetro REALES del proyecto (rev7: se citaba get_v1_products)
+    const exNote = ops.find(o => Object.keys(o.group[0].query || {}).length) || ops[0];
+    const exNoteFn = exFnName(exNote);
+    const exNoteParam = Object.keys(exNote.group[0].query || {})[0];
+    const exNoteVal = exNoteParam ? (exNote.group.flatMap(c => [c.query?.[exNoteParam]]).find(v => v !== undefined && v !== null) ?? 'valor') : null;
+    const ejemploNota = langId === 'python'
+      ? `${exNoteFn}(${exNoteParam ? `${exNoteParam}=${JSON.stringify(String(exNoteVal))}` : ''})`
+      : `${exNoteFn}(${exNoteParam ? `{ ${camel(exNoteParam)}: ${JSON.stringify(String(exNoteVal))} }` : ''})`;
+    L.push(`- Los valores observados (query, segmentos de ruta y cuerpo) van como **valores por defecto** de cada función: sobrescríbelos al llamar (p. ej. \`${ejemploNota}\`).`);
   } else {
     L.push('- Cada función replica la llamada observada tal cual (query y cuerpo literales).');
   }
@@ -2745,7 +2796,10 @@ export function genReadme(project, langId) {
   if (anyAuth) {
     L.push('- Las credenciales detectadas viajan incrustadas en el código (convención rae: cero configuración). Si expiran, vuelve a capturar el tráfico y regenera.');
   }
-  L.push('- Si el sitio rediseña su frontend, este cliente **no se rompe**: consume la misma API que la web (la ventaja sobre un scraper).');
+  L.push('- Si el sitio rediseña su frontend, este cliente **no se rompe por eso**: consume la misma API que la web (la ventaja sobre un scraper). Sí se rompe si la **API** cambia de forma: \`ApiValidationError\` te lo avisa en vez de devolver datos incorrectos.');
+  if (langId === 'typescript' || langId === 'javascript') {
+    L.push('- Este cliente es \`fetch\` puro: **no resuelve desafíos de Cloudflare ni guarda cookies**. Si el sitio los exige, eso va en tu capa de red (por ejemplo un \`fetchImpl\` propio con cookie jar, o la capa de red de tu app).');
+  }
   L.push('');
   // ---- campos unknown (revisión 4, punto 2) ----
   if (langId === 'typescript' || langId === 'javascript') {
@@ -2768,13 +2822,13 @@ export function genReadme(project, langId) {
     L.push(`El cliente apunta POR DEFECTO a **producción** (\`${host0}\`): toda llamada a las funciones exportadas, sin configurar nada, va al sitio real.`);
     L.push('');
     L.push('- Para staging/desarrollo: `RAE_BASE_URL=https://tu-staging npm run demo` — el demo la lee y redirige todas las llamadas sin tocar código.');
-    L.push('- En código propio: `setBaseUrl("https://tu-staging")` antes de la primera llamada, o `createApiClient({ baseUrl: "https://tu-staging" })` para instancias independientes.');
+    L.push('- En código propio: `setBaseUrl("https://tu-staging")` antes de la primera llamada, o `createApiClient({ baseUrl: "https://tu-staging" })` para instancias independientes' + (calls.some(c => /^(POST|PUT|PATCH|DELETE)$/.test(c.method)) ? ' (ver también [Escrituras y guarda](#escrituras-y-guarda-confirmwrites))' : '') + '.');
     L.push('');
     L.push('## Pruebas y entornos');
     L.push('');
-    L.push('- **Comportamiento sin red** (TS): `npm test` — suite con fetch simulado: éxito JSON, cuerpo vacío, errores HTTP, timeout en la lectura, cancelación, reintentos y campos unknown.');
+    L.push('- **Comportamiento sin red** (TS): `npm test` — suite con fetch simulado (`tsx --test`, 18 pruebas): éxito JSON, cuerpo vacío, errores HTTP, timeout en la lectura, cancelación, reintentos, campos unknown y la guarda de escrituras (flag global, instancia, independencia entre ambos, y bloqueo de PUT/PATCH/DELETE).');
     L.push('- **Smoke test de solo lectura**: `npm run demo` — nunca ejecuta escrituras; usa `RAE_BASE_URL=https://staging…` para apuntar a otro entorno sin tocar código.');
-    L.push('- **Escrituras** (`npm run demo:write`): usa staging o datos de prueba, NUNCA producción. Requiere confirmación interactiva, o `RAE_CONFIRM_WRITES=1 --yes` en CI. Recuerda que registrar vistas o enviar reportes NO son operaciones inocuas aunque parezcan de lectura.');
+    L.push('- **Escrituras** (`npm run demo:write`): usa staging o datos de prueba, NUNCA producción. Requiere confirmación interactiva, o `RAE_CONFIRM_WRITES=1 --yes` en CI. Tras confirmar, el demo activa \`setConfirmWrites(true)\`; sin eso la guarda del cliente bloquea los POST. Recuerda que registrar vistas o enviar reportes NO son operaciones inocuas aunque parezcan de lectura.');
     L.push('- **Límites de uso**: el demo pausa 300 ms entre llamadas; respeta los límites del sitio y no lo lances en bucle contra producción.');
     L.push('');
     L.push('### Checklist antes de producción');
@@ -2784,6 +2838,10 @@ export function genReadme(project, langId) {
     L.push('- [ ] `check_fixture` con fixtures REALES de staging en verde');
     L.push('- [ ] Smoke test de solo lectura en staging (`RAE_BASE_URL=… npm run demo`)');
     L.push('- [ ] Escrituras probadas solo con datos de prueba');
+    const hasWritesChk = calls.some(c => /^(POST|PUT|PATCH|DELETE)$/.test(c.method));
+    if (hasWritesChk) {
+      L.push('- [ ] En producción, las escrituras habilitadas solo en la instancia que las necesita (\`createApiClient({ confirmWrites: true })\`), no con \`setConfirmWrites(true)\` global');
+    }
     L.push('');
     // anexo: historial COMPLETO de captura (las N llamadas originales)
     L.push('## Anexo: llamadas capturadas');

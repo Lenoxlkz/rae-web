@@ -1169,3 +1169,67 @@ test('R6-2: README lista operaciones consolidadas (no las 188 llamadas) y sin re
   // ejemplo con funciones y valores reales del proyecto
   assert.ok(/getApiMangasByManga\(\{ manga: "(nova|one-piece)" \}\)/.test(readme), 'ejemplo con función y slug observado');
 });
+
+
+/* -------- Revisión 7: suite del analista (flag global + independencia) y README de escrituras -------- */
+
+test('R7-1: suite con 18 pruebas — flag global, independencia instancia/global, PUT/PATCH/DELETE', async () => {
+  const mk = (m, u, body) => new HttpCall({
+    method: m, url: 'https://a.dev' + u, status: m === 'POST' ? 204 : 200,
+    requestBody: body ? JSON.stringify(body) : undefined, requestBodyType: body ? 'json' : undefined,
+    mimeType: 'application/json', responseBody: m === 'POST' ? '' : JSON.stringify({ ok: true }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('GET', '/api/x'), mk('POST', '/api/views', { type: 'manga', slug: 'x' })] });
+  const files = GENERATORS.typescript.gen(p);
+  const suite = files.find(f => f.name === 'client_behavior.test.ts').content;
+  const nTests = (suite.match(/^test\(/gm) || []).length;
+  assert.equal(nTests, 18, 'la suite debe tener exactamente 18 pruebas');
+  // los 6 tests nuevos del analista
+  for (const probe of [
+    'sin setConfirmWrites lanza ApiWriteGuardError y NO llama a fetch',
+    'setConfirmWrites(true) habilita el POST y setConfirmWrites(false) lo vuelve a bloquear',
+    'el flag global NO habilita una instancia creada sin confirmWrites',
+    'una instancia con confirmWrites: true escribe aunque el flag global esté desactivado',
+    'GET pasa sin confirmWrites',
+    'PUT, PATCH y DELETE también se bloquean',
+  ]) assert.ok(suite.includes(probe), 'falta: ' + probe);
+  // el helper restaura el estado global
+  assert.ok(suite.includes('conEstadoGlobal') && suite.includes('globalThis.fetch = fetchOriginal'), 'restaura el estado global');
+  // compila y pasa de verdad
+  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync('/tmp/rae-r7-');
+  for (const f of files.filter(f => f.name.endsWith('.ts'))) writeFileSync(join(dir, f.name), f.content);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 't', type: 'module', devDependencies: { tsx: '^4' } }));
+  const npm = spawnSync('npm', ['install', '--no-fund', '--no-audit', '--silent'], { cwd: dir, encoding: 'utf-8', timeout: 180000 });
+  assert.equal(npm.status, 0, 'npm install: ' + npm.stderr);
+  // NODE_OPTIONS heredado haría que node:test se ejecute recursivamente dentro
+  // de este test: se limpia el entorno para que la suite hija corra standalone
+  const t = spawnSync('npx', ['tsx', '--test', 'client_behavior.test.ts'], { cwd: dir, encoding: 'utf-8', timeout: 180000, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  assert.ok((t.stdout + t.stderr).includes('ℹ pass 18'), '18/18 en verde: ' + (t.stdout + t.stderr).slice(-400));
+  assert.ok((t.stdout + t.stderr).includes('ℹ fail 0'), 'cero fallos');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R7-2: README genera sección Escrituras y guarda con tabla, ejemplo y notas del analista', () => {
+  const mk = (m, u, body) => new HttpCall({
+    method: m, url: 'https://a.dev' + u, status: m === 'POST' ? 204 : 200,
+    requestBody: body ? JSON.stringify(body) : undefined, requestBodyType: body ? 'json' : undefined,
+    mimeType: 'application/json', responseBody: m === 'POST' ? '' : JSON.stringify({ ok: true }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('GET', '/api/x'), mk('POST', '/api/views', { type: 'manga', slug: 'x' })] });
+  const readme = genReadme(p, 'typescript')[0].content;
+  assert.ok(readme.includes('## Escrituras y guarda (`confirmWrites`)'), 'sección presente');
+  assert.ok(readme.includes('| Forma | Alcance | Úsala para |'), 'tabla de las dos formas');
+  assert.ok(readme.includes('createApiClient({ baseUrl, confirmWrites: true })') && readme.includes('setConfirmWrites(true)'), 'ambas formas documentadas');
+  assert.ok(readme.includes('cambio incompatible'), 'nota de incompatibilidad');
+  assert.ok(readme.includes('**no** habilita instancias'), 'nota de independencia');
+  assert.ok(readme.includes('no resuelve desafíos de Cloudflare ni guarda cookies'), 'nota Cloudflare');
+  assert.ok(readme.includes('no se rompe por eso'), 'frase de rediseños matizada');
+  assert.ok(!readme.includes('get_v1_products'), 'sin ejemplos de otros proyectos');
+  assert.ok(readme.includes('las escrituras habilitadas solo en la instancia'), 'checklist actualizado');
+  // sin escrituras no se genera la sección (GET-only)
+  const p2 = new Project({ name: 'T', calls: [mk('GET', '/api/x')] });
+  const r2 = genReadme(p2, 'typescript')[0].content;
+  assert.ok(!r2.includes('## Escrituras y guarda'), 'sin sección si no hay escrituras');
+});

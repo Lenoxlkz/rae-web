@@ -145,21 +145,34 @@ function genBehaviorTestTs(opMeta) {
   const sample = opMeta.find(m => m.shape && m.shapeConst);
   const shapeConst = sample ? sample.shapeConst : 'null';
   const sampleShape = sample ? JSON.stringify(sample.shape) : 'null';
+  // operación de escritura para probar el flag global: la primera con cuerpo
+  // (POST/PUT/PATCH/DELETE). Su primer arg observado sirve de llamada válida.
+  const writeOp = opMeta.find(m => /^(POST|PUT|PATCH|DELETE) /.test(m.key));
+  const writeFn = writeOp ? writeOp.fn : null;
+  // muestra de llamada a la writeFn: defaults observados ({}) o con marcador
+  const writeCall = writeOp && writeOp.pp && writeOp.pp.length
+    ? `{ ${writeOp.pp[0].name}: "test" }`
+    : '{}';
+  // ruta plantilla de la writeOp para el test del flag global
+  const writeMethod = writeOp ? writeOp.key.split(' ')[0] : 'POST';
+  const writePathRaw = writeOp ? writeOp.key.split(' ')[1] : '/api/x';
   return `/**
  * Suite de comportamiento del cliente generado — fetch simulado, sin red.
  *
- *   npm test        (node --test, compilado a JS con tsc)
+ *   npm test        (tsx --test client_behavior.test.ts)
  *
  * Cubre: éxito JSON, cuerpo vacío (204), error HTTP tipado, timeout durante
  * la lectura del cuerpo, cancelación (AbortSignal), reintentos con backoff,
  * JSON malformado, los campos unknown presente/ausente/null y la guarda de
- * escrituras (POST sin confirmar no toca la red; confirmado sí).
+ * escrituras: POST sin confirmar no toca la red, confirmado sí, el flag
+ * global setConfirmWrites() y su independencia de las instancias, y el
+ * bloqueo de PUT/PATCH/DELETE.
  * Si un día se regenera el cliente con otro contrato, esta suite sigue
  * pasando: usa SHAPE reales importadas del propio cliente.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ApiClient, ApiError, ApiParseError, ApiTimeoutError, ApiValidationError, ApiWriteGuardError, validate, ${shapeConst}, type Shape } from "./api_client.js";
+import { ApiClient, ApiError, ApiParseError, ApiTimeoutError, ApiValidationError, ApiWriteGuardError, createApiClient, setBaseUrl, setConfirmWrites,${writeFn ? ` ${writeFn},` : ''} validate, ${shapeConst}, type Shape } from "./api_client.js";
 
 // respuesta válida según el contrato real de ${sample ? sample.fn : '—'}: sirve
 // como canario de que el SHAPE exportado y el validador siguen casando.
@@ -306,6 +319,80 @@ test("guarda de escrituras: con confirmWrites: true el POST se ejecuta", async (
   const out = await api.request<null>("POST", "/api/x", null, { body: "{}" });
   assert.equal(out, null);
   assert.equal(calls, 1, "con la confirmación activa el POST llega a la red");
+});
+
+// ---- guarda de escrituras: flag GLOBAL (funciones exportadas) e INSTANCIA ----
+// Las funciones exportadas usan un cliente por defecto que captura globalThis.fetch
+// al crearse; se fuerza su recreación con una baseUrl distinta en cada prueba y se
+// restaura todo el estado global al terminar (el resto de la suite no se contamina).
+let urlSeq = 0;
+async function conEstadoGlobal(fn: (calls: { n: number }) => Promise<void>, respuesta: () => Response = () => new Response(null, { status: 204 })): Promise<void> {
+  const fetchOriginal = globalThis.fetch;
+  const calls = { n: 0 };
+  globalThis.fetch = (async () => { calls.n++; return respuesta(); }) as unknown as typeof fetch;
+  setBaseUrl(\`http://global-\${++urlSeq}.test\`);
+  setConfirmWrites(false);
+  try {
+    await fn(calls);
+  } finally {
+    setConfirmWrites(false);
+    globalThis.fetch = fetchOriginal;
+  }
+}
+
+test("flag global: ${writeFn}() sin setConfirmWrites lanza ApiWriteGuardError y NO llama a fetch", async () => {
+  await conEstadoGlobal(async (calls) => {
+    await assert.rejects(() => ${writeFn}(${writeCall}), (e: unknown) => e instanceof ApiWriteGuardError && e.operation === "${writeMethod} ${writePathRaw}");
+    assert.equal(calls.n, 0, "la guarda actúa antes de la red");
+  });
+});
+
+test("flag global: setConfirmWrites(true) habilita el POST y setConfirmWrites(false) lo vuelve a bloquear", async () => {
+  await conEstadoGlobal(async (calls) => {
+    setConfirmWrites(true);
+    assert.equal(await ${writeFn}(${writeCall}), null);
+    assert.equal(calls.n, 1, "confirmado: el POST llega a la red");
+    setConfirmWrites(false);
+    await assert.rejects(() => ${writeFn}(${writeCall}), ApiWriteGuardError);
+    assert.equal(calls.n, 1, "desactivado de nuevo: no hay una segunda llamada");
+  });
+});
+
+test("independencia: el flag global NO habilita una instancia creada sin confirmWrites", async () => {
+  await conEstadoGlobal(async (calls) => {
+    setConfirmWrites(true);
+    const instancia = createApiClient({ baseUrl: "http://instancia.test" }); // sin confirmWrites
+    await assert.rejects(() => instancia.request("POST", "/api/x", null, { body: "{}" }), ApiWriteGuardError);
+    assert.equal(calls.n, 0, "la instancia sigue bloqueada aunque el global esté activo");
+  });
+});
+
+test("independencia: una instancia con confirmWrites: true escribe aunque el flag global esté desactivado", async () => {
+  await conEstadoGlobal(async (calls) => {
+    // global desactivado (por defecto en conEstadoGlobal)
+    const instancia = createApiClient({ baseUrl: "http://instancia.test", confirmWrites: true });
+    assert.equal(await instancia.request<null>("POST", "/api/x", null, { body: "{}" }), null);
+    assert.equal(calls.n, 1, "la instancia confirmada escribe");
+    await assert.rejects(() => ${writeFn}(${writeCall}), ApiWriteGuardError); // y el global sigue bloqueado
+    assert.equal(calls.n, 1, "el global no se habilitó por efecto de la instancia");
+  });
+});
+
+test("la guarda no afecta a las lecturas: GET pasa sin confirmWrites (global ni instancia)", async () => {
+  await conEstadoGlobal(async (calls) => {
+    const instancia = createApiClient({ baseUrl: "http://instancia.test", fetchImpl: asFetch(async () => { calls.n++; return okJson({}); }) });
+    await instancia.request("GET", "/api/x", null, {});
+    assert.equal(calls.n, 1, "GET llega a la red sin confirmación");
+  });
+});
+
+test("guarda: PUT, PATCH y DELETE también se bloquean antes de tocar la red", async () => {
+  let calls = 0;
+  const api = mkClient(asFetch(async () => { calls++; return okJson({}); }) as typeof fetch);
+  for (const metodo of ["PUT", "PATCH", "DELETE"] as const) {
+    await assert.rejects(() => api.request(metodo, "/api/x", null, { body: "{}" }), ApiWriteGuardError, \`\${metodo} debe bloquearse\`);
+  }
+  assert.equal(calls, 0);
 });
 `;
 }
