@@ -795,3 +795,119 @@ test('L-6: defaults null omiten la clave de la query (no page= vacía)', async (
   assert.ok(url.includes('page=9'), `el valor explícito sí viaja: ${url}`);
   rmSync(dir, { recursive: true, force: true });
 });
+
+/* -------- Fixes revisión 3: typecheck, __opt:[], Retry-After, --yes -------- */
+
+test('R3-1: default null de query → tipo "string | null" (tsc --strict pasa)', () => {
+  // el error real del análisis: order = null con order?: string → TS2322
+  const r1 = JSON.stringify({ data: [] });
+  const mk = (q) => new HttpCall({
+    method: 'GET', url: `https://a.dev/api/mangas?${new URLSearchParams(q)}`, query: q,
+    status: 200, mimeType: 'application/json', responseBody: r1,
+  });
+  const p = new Project({ name: 'T', calls: [mk({ genre: '18', per_page: '14' }), mk({ order: 'views', per_page: '30' })] });
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  assert.ok(/order = null/.test(ts), 'order con default null (solo en la otra variante)');
+  assert.ok(/order\?: string \| null/.test(ts), 'tipo acepta null');
+  // método de clase Y función exportada comparten la misma anotación
+  const annot = (ts.match(/order\?: string \| null/g) || []).length;
+  assert.equal(annot, 2, 'anotación en método y función exportada');
+  // los defaults con valor observado no cambian
+  assert.ok(ts.includes('genre = "18"') || ts.includes('genre = "18"'), 'genre con valor observado');
+});
+
+test('R3-2: campo observado SOLO como null → __opt:null (nunca __opt:[]) y tipo unknown', () => {
+  // author/volume/score del caso real: presentes pero SIEMPRE null en las capturas
+  const v1 = JSON.stringify({ title: 'T', author: null, chapters: [{ n: 1, volume: null }] });
+  const v2 = JSON.stringify({ title: 'T2', author: null, chapters: [{ n: 2, volume: null }] });
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(v1), mk(v2)] });
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  assert.ok(!ts.includes('"__opt":[]'), 'no se emite __opt:[] (el bug del validador)');
+  const m = ts.match(/const SHAPE_GetApiThingResponse: Shape = (\{.*\});/);
+  assert.ok(m, 'SHAPE declarada');
+  const shape = JSON.parse(m[1]);
+  assert.equal(shape.author.__opt, null);
+  assert.equal(shape.author.__nullable, true);
+  assert.equal(shape.chapters.__array.volume.__opt, null);
+  // el tipo derivado es unknown (antes: unión vacía "| null")
+  assert.ok(/"author"\?: unknown/.test(ts), 'author?: unknown');
+  assert.ok(!/"author"\?:  \| null/.test(ts), 'sin unión vacía');
+  assert.ok(!/"author"\?: unknown \| null/.test(ts), 'unknown sin | null redundante');
+});
+
+test('R3-2b: runtime __opt:null acepta valor presente, ausente y null (sin ApiValidationError)', async () => {
+  const v1 = JSON.stringify({ title: 'T', author: null });
+  const v2 = JSON.stringify({ title: 'T2', author: null });
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(v1), mk(v2)] });
+  const files = GENERATORS.javascript.gen(p);
+  const { writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join('/tmp', 'rae-r3-'));
+  for (const f of files) writeFileSync(join(dir, f.name), f.content);
+  const mod = await import('file://' + join(dir, 'api_client.mjs'));
+  for (const body of ['{"title":"T","author":"Fulano"}', '{"title":"T"}', '{"title":"T","author":null}', '{"title":"T","author":42}']) {
+    const fetchImpl = async () => ({ ok: true, status: 200,
+      headers: new Map([['content-type', 'application/json']]), text: async () => body });
+    const client = mod.createApiClient({ baseUrl: 'http://x.dev', fetchImpl, retries: 0 });
+    const out = await client.request('GET', '/api/thing', null, {});
+    assert.ok(out && typeof out === 'object', `valida sin ApiValidationError: ${body}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R3-3: Retry-After admite segundos Y fecha HTTP', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/list', status: 200, mimeType: 'application/json', responseBody: '{"ok": true}' }),
+  ]});
+  for (const gen of ['typescript', 'javascript']) {
+    const code = GENERATORS[gen].gen(p)[0].content;
+    assert.ok(code.includes('retry-after'), `${gen}: lee retry-after`);
+    assert.ok(code.includes('Date.parse(raRaw)'), `${gen}: parsea fecha HTTP`);
+    assert.ok(code.includes('Math.max(0, at - Date.now())'), `${gen}: fecha → ms restantes, nunca negativo`);
+    // el caso previo (solo segundos) sigue cubierto
+    assert.ok(code.includes('Number(raRaw) * 1000'), `${gen}: segundos`);
+  }
+});
+
+test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', async () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/list', status: 200, mimeType: 'application/json', responseBody: '{"ok": true}' }),
+  ]});
+  const files = GENERATORS.javascript.gen(p);
+  const { writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join('/tmp', 'rae-r3b-'));
+  for (const f of files) writeFileSync(join(dir, f.name), f.content);
+  const mod = await import('file://' + join(dir, 'api_client.mjs'));
+  let calls = 0;
+  const when = new Date(Date.now() + 400).toUTCString(); // +400 ms
+  const fetchImpl = async () => {
+    calls++;
+    if (calls === 1) return { ok: false, status: 429,
+      headers: new Map([['retry-after', when], ['content-type', 'text/plain']]), text: async () => 'rate' };
+    return { ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => '{"ok": true}' };
+  };
+  const client = mod.createApiClient({ baseUrl: 'http://x.dev', fetchImpl, retries: 1 });
+  const t0 = Date.now();
+  const out = await client.request('GET', '/api/list', null, {});
+  const waited = Date.now() - t0;
+  assert.ok(out && out.ok === true, 'reintenta tras 429 con Retry-After fecha');
+  assert.ok(waited >= 250, `esperó la fecha HTTP (~400 ms), no backoff mínimo: ${waited} ms`);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R3-4: --yes solo omite confirmación con RAE_CONFIRM_WRITES (TS y JS)', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/list', status: 200, mimeType: 'application/json', responseBody: '{"ok": true}' }),
+    new HttpCall({ method: 'POST', url: 'https://a.dev/api/views', status: 204, requestBody: '{"slug": "x"}', requestBodyType: 'json' }),
+  ]});
+  for (const [id, demoName] of [['typescript', 'demo.ts'], ['javascript', 'demo.mjs']]) {
+    const demo = GENERATORS[id].gen(p).find(f => f.name === demoName).content;
+    assert.ok(demo.includes('RAE_CONFIRM_WRITES'), `${id}: --yes protegido por entorno`);
+    assert.ok(/process\.argv\.includes\("--yes"\) && \(process\.env\.RAE_CONFIRM_WRITES === "1"/.test(demo), `${id}: solo 1/true habilitan`);
+    assert.ok(demo.includes('--yes ignorado'), `${id}: avisa cuando se ignora`);
+    assert.ok(demo.includes('y/N'), `${id}: confirmación interactiva intacta`);
+  }
+});

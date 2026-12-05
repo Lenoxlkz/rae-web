@@ -17,7 +17,8 @@ Valida el contrato de producción del cliente generado tras la revisión 2:
       colgado → ApiTimeoutError, no un hang indefinido).
     - Reintentos GET 502→200; protocolos no http/https y allowHosts.
  4. demo.ts: read-only por defecto; --write pide confirmación (sin TTY
-    aborta con exit 1); --write --yes ejecuta también los POST.
+    aborta con exit 1); --write --yes ejecuta los POST solo con
+    RAE_CONFIRM_WRITES=1 (R3-4).
 
 Requisitos: demo_site.py (8901) corriendo; TypeScript en /tmp/tstypes;
 fixture: scripts/e2e_ts_fixture.mjs.
@@ -173,10 +174,16 @@ def main():
     check("12. demo --write SIN TTY: lista las escrituras y aborta (exit 1)",
           r.returncode == 1 and "--yes" in r.stdout and "ESCRITURAS" in r.stdout,
           f"exit={r.returncode}")
+    # R3-4: --yes ignorado sin RAE_CONFIRM_WRITES (aborta como sin --yes)
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
+    check("13a. demo --write --yes SIN RAE_CONFIRM_WRITES: --yes ignorado, aborta exit 1",
+          r.returncode == 1 and "RAE_CONFIRM_WRITES" in (r.stdout + r.stderr),
+          f"exit={r.returncode}")
+    env_yes = {**os.environ, "RAE_BASE_URL": DEMO, "RAE_CONFIRM_WRITES": "1"}
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_yes)
     n_ok_w = len([l for l in r.stdout.splitlines() if l.startswith("OK  ")])
     has_write = any("[write]" in l for l in r.stdout.splitlines())
-    check("13. demo --write --yes: 18 operaciones incl. los 2 POST, exit 0",
+    check("13b. demo --write --yes CON RAE_CONFIRM_WRITES=1: 18 ops incl. los 2 POST, exit 0",
           r.returncode == 0 and n_ok_w >= 18 and has_write,
           f"ok={n_ok_w} exit={r.returncode}")
 

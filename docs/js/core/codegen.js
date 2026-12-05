@@ -599,9 +599,15 @@ export function genJavaScript(project) {
   L.push('          try { detail = (await guard(() => resp.text())).slice(0, MAX_ERROR_BODY); } catch {}');
   L.push('          const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
   L.push('          if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
-  L.push('            const ra = Number(resp.headers.get("retry-after")) * 1000;');
+  L.push('            // Retry-After: segundos ("120") o fecha HTTP (RFC 9110 §10.7.3)');
+  L.push('            const raRaw = resp.headers.get("retry-after");');
+  L.push('            let raMs = Number(raRaw) * 1000;');
+  L.push('            if (!Number.isFinite(raMs) && raRaw) {');
+  L.push('              const at = Date.parse(raRaw); // fecha HTTP: "Wed, 21 Oct 2015 07:28:00 GMT"');
+  L.push('              if (Number.isFinite(at)) raMs = Math.max(0, at - Date.now());');
+  L.push('            }');
   L.push('            const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
-  L.push('            await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
+  L.push('            await new Promise((r) => setTimeout(r, Number.isFinite(raMs) && raMs > 0 ? raMs : backoff));');
   L.push('            lastError = err;');
   L.push('            continue;');
   L.push('          }');
@@ -789,7 +795,11 @@ function genJsDemo(opMeta) {
   L.push(`import { setBaseUrl, ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
-  L.push('const YES = process.argv.includes("--yes");');
+  L.push('// --yes solo con confirmación de entorno: evita mutar producción por accidente');
+  L.push('const YES = process.argv.includes("--yes") && (process.env.RAE_CONFIRM_WRITES === "1" || process.env.RAE_CONFIRM_WRITES === "true");');
+  L.push('if (process.argv.includes("--yes") && !YES) {');
+  L.push('  console.error("--yes ignorado: exporta RAE_CONFIRM_WRITES=1 para omitir la confirmación (solo staging/CI).");');
+  L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
   L.push('');
@@ -822,7 +832,7 @@ function genJsDemo(opMeta) {
   L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
-  L.push('        console.log("\\nSin TTY interactiva: usa --yes para confirmar escrituras (solo en staging/CI).");');
+  L.push('        console.log("\\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras (solo staging/CI).");');
   L.push('        process.exit(1);');
   L.push('      }');
   L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
@@ -1019,6 +1029,16 @@ function mergeShapes(shapes) {
     const anyNull = valid.some(sh => sh[k] === null);
     const always = present.length === valid.length;
     const parts = present.map(sh => sh[k]);
+    if (!parts.length) {
+      // FIX __opt:[]: la clave SOLO se observó como null (nunca con valor).
+      // Antes caía en la rama "primitivos" ([] .every() es vacuamente true)
+      // y emitía {__opt: []}: el validador del cliente leía ese arreglo
+      // vacío como "ningún tipo aceptado" y cualquier valor presente
+      // (author, volume…) disparaba ApiValidationError; además el tipo
+      // derivado era la unión vacía "". Ahora: opcional nullable unknown.
+      out[k] = { __opt: null, __nullable: true };
+      continue;
+    }
     if (parts.every(p => typeof p === 'string')) {
       // tipos primitivos: igual en todas → requerido; si difiere → unión opcional
       const types = [...new Set(parts)];
@@ -1039,7 +1059,8 @@ function mergeShapes(shapes) {
       if (always && !anyNull) out[k] = merged;
       else out[k] = { __opt: merged, __nullable: anyNull };
     } else {
-      // mixto (p. ej. string en una variante, objeto en otra): opcional unknown
+      // mixto (p. ej. string en una variante, objeto en otra): opcional
+      // unknown — misma representación que "solo se observó null".
       out[k] = { __opt: null, __nullable: true };
     }
   }
@@ -1124,6 +1145,8 @@ function mergeShapesStrict(shapes) {
  * Tipo TS para un shape de shapeOfStrict/mergeShapesStrict. Los objetos
  * vacíos se tipan como Record<string, unknown> (se observó un objeto, pero
  * sin estructura conocida) y los arrays sin elementos como unknown[].
+ * Los campos "solo null observado" (__opt null + __nullable) se tipan
+ * unknown: el tipo real nunca se pudo inferir.
  */
 function typeFromShapeV2(sh, depth = 0) {
   if (sh === null || sh === undefined) return 'unknown';
@@ -1135,9 +1158,10 @@ function typeFromShapeV2(sh, depth = 0) {
     return inner === 'unknown' ? 'unknown[]' : `${inner}[]`;
   }
   if ('__opt' in sh) {
-    let base = typeFromShapeV2(sh.__opt, depth + 1);
-    if (sh.__nullable) base += ' | null';
-    return base;
+    const base = typeFromShapeV2(sh.__opt, depth + 1);
+    // unknown ya cubierte null (y la unión vacía del viejo __opt:[] desapareció)
+    if (base === 'unknown') return 'unknown';
+    return sh.__nullable ? `${base} | null` : base;
   }
   if (depth > 6) return 'unknown';
   const entries = Object.entries(sh).map(([k, v]) => {
@@ -1204,7 +1228,11 @@ export function genTypeScript(project) {
       // L-6: null = clave solo vista en otra variante → no enviar "clave="
       const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? null);
       defaults.push(`${ca(k)} = ${isBodyKey || raw !== null ? JSON.stringify(isBodyKey ? raw : s(raw)) : 'null'}`);
-      annots.push(`${ca(k)}?: ${isBodyKey ? (raw === null ? 'null' : typeof raw) : 'string'}`);
+      // FIX typecheck: default null (clave solo vista en otra variante) exige
+      // que el tipo acepte null; antes "order?: string" + "order = null"
+      // fallaba en tsc --strict (TS2322) en método Y función exportada.
+      const argType = isBodyKey ? (raw === null ? 'null' : typeof raw) : (raw === null ? 'string | null' : 'string');
+      annots.push(`${ca(k)}?: ${argType}`);
     }
     if (!flatBody && bodyJson !== null) {
       defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
@@ -1477,9 +1505,15 @@ export function genTypeScript(project) {
   L.push('          try { detail = (await guard(() => resp.text())).slice(0, MAX_ERROR_BODY); } catch { /* ilegible */ }');
   L.push('          const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
   L.push('          if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
-  L.push('            const ra = Number(resp.headers.get("retry-after")) * 1000;');
+  L.push('            // Retry-After: segundos ("120") o fecha HTTP (RFC 9110 §10.7.3)');
+  L.push('            const raRaw = resp.headers.get("retry-after");');
+  L.push('            let raMs = Number(raRaw) * 1000;');
+  L.push('            if (!Number.isFinite(raMs) && raRaw) {');
+  L.push('              const at = Date.parse(raRaw); // fecha HTTP: "Wed, 21 Oct 2015 07:28:00 GMT"');
+  L.push('              if (Number.isFinite(at)) raMs = Math.max(0, at - Date.now());');
+  L.push('            }');
   L.push('            const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
-  L.push('            await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
+  L.push('            await new Promise((r) => setTimeout(r, Number.isFinite(raMs) && raMs > 0 ? raMs : backoff));');
   L.push('            lastError = err;');
   L.push('            continue;');
   L.push('          }');
@@ -1632,7 +1666,8 @@ function genTsDemo(opMeta, host) {
   L.push(' *                            usa staging: los POST usan los valores');
   L.push(' *                            observados en el tráfico y pueden mutar datos');
   L.push(' *                            reales o disparar reportes/métricas.');
-  L.push(' *   --yes                   → omite la confirmación (solo CI/staging)');
+  L.push(' *   --yes                   → omite la confirmación; SOLO con');
+  L.push(' *                            RAE_CONFIRM_WRITES=1 (staging/CI)');
   L.push(' */');
   const fns = opMeta.map(m => m.fn);
   L.push('import process from "node:process";');
@@ -1646,7 +1681,11 @@ function genTsDemo(opMeta, host) {
   L.push('} from "./api_client.js";');
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
-  L.push('const YES = process.argv.includes("--yes");');
+  L.push('// --yes solo con confirmación de entorno: evita mutar producción por accidente');
+  L.push('const YES = process.argv.includes("--yes") && (process.env.RAE_CONFIRM_WRITES === "1" || process.env.RAE_CONFIRM_WRITES === "true");');
+  L.push('if (process.argv.includes("--yes") && !YES) {');
+  L.push('  console.error("--yes ignorado: exporta RAE_CONFIRM_WRITES=1 para omitir la confirmación (solo staging/CI).");');
+  L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
   L.push('');
@@ -1680,7 +1719,7 @@ function genTsDemo(opMeta, host) {
   L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
-  L.push('        console.log("\\nSin TTY interactiva: usa --yes para confirmar escrituras (solo en staging/CI).");');
+  L.push('        console.log("\\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras (solo staging/CI).");');
   L.push('        process.exit(1);');
   L.push('      }');
   L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
