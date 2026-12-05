@@ -138,12 +138,16 @@ function singular(word) {
  *  - tiene guiones (one-piece, mi-pagina-2) — señal fuerte de valor, o
  *  - sigue a lang/language/locale y parece código de idioma (es, en, pt-BR), o
  *  - sigue a un segmento "portador de valor" (genre, category, type, …).
- * Los nombres de recurso (products, users) NUNCA son slugs.
+ * Los nombres de recurso (products, users) NUNCA son slugs: no tienen
+ * guiones y solo aparecen tras api/v1 o tras otro recurso.
  */
 const VALUE_BEARING = new Set(['genre', 'genres', 'lang', 'language', 'locale',
   'category', 'categories', 'cat', 'type', 'types', 'kind', 'status', 'sort',
   'order', 'tag', 'tags', 'country', 'region', 'city', 'state', 'author',
   'user', 'users', 'source', 'format', 'mode', 'list', 'group', 'topic']);
+/** Prefijos técnicos habituales: lo que sigue NO es slug de recurso. */
+const NON_RESOURCE = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest',
+  'public', 'private', 'internal', 'admin', 'app', 'svc', 'service', 'gateway']);
 
 function pathParams(call) {
   try {
@@ -155,14 +159,20 @@ function pathParams(call) {
       const prev = (segs[i - 1] || '').toLowerCase();
       const isId = /^\d+$/.test(seg) ||
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg);
-      // slug: con guiones (one-piece), o código de idioma, o valor tras genre/category/…
+      // slug: con guiones (one-piece) salvo subsección fija del proyecto,
+      // código de idioma tras lang/, o valor tras genre/category/…
       const isSlug = !isId && i >= 2 && prev && (
         /^[a-z0-9]+(-[a-z0-9]+)+$/i.test(seg) ||                       // one-piece
         (/^(lang|language|locale)$/.test(prev) && /^[a-z]{2}(-[a-z]{2})?$/i.test(seg)) || // es, pt-BR
         (VALUE_BEARING.has(prev) && /^[a-z0-9][a-z0-9_-]*$/i.test(seg)) // genre/drama
       );
       if ((isId || isSlug) && prev) {
-        const base = isId ? singular(prev) + '_id' : prev;
+        // nombre: userId para IDs; para slugs, el recurso anterior en
+        // singular si es plural (mangas → manga), si no el segmento previo
+        let base;
+        if (isId) base = singular(prev) + '_id';
+        else if (VALUE_BEARING.has(prev)) base = prev;
+        else base = singular(prev) || prev; // /api/mangas/one-piece → manga
         out.push({ name: safeName(base), value: seg, idx: i, kind: isId ? 'id' : 'slug' });
       }
     }
@@ -374,93 +384,269 @@ export function genPython(project) {
 
 export function genJavaScript(project) {
   const calls = project.selectedCalls;
-  const names = fnNames(calls);
   const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
+  // consolidación: UNA función por operación (method + plantilla de ruta)
+  const ops = operations(calls);
+  const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
+  const ctx = fixedSegments(calls);
+  const opMeta = ops.map(({ key, group }) => {
+    const first = group[0];
+    const [method, tpl] = key.split(' ');
+    const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
+    const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
+      .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
+    const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
+    const fn = camel(safeName(withMarker || fnName(first)));
+    const pp = pathParams(first).filter(p => !ctx.fixedTails.has(p.value));
+    const wantsJson = group.some(hasJsonResp);
+    const shape = wantsJson
+      ? mergeShapes(group.filter(hasJsonResp).map(c => shapeOf(tryParseJson(c.responseBody) ?? {})))
+      : null;
+    return { key, group, fn, pp, shape, wantsJson };
+  });
+  const used = new Set();
+  for (const m of opMeta) {
+    let n = m.fn, i = 2;
+    while (used.has(n)) n = `${m.fn}${i++}`;
+    used.add(n);
+    m.fn = n;
+  }
+
   const L = [];
   L.push('// Cliente API generado con rae-web (modo manual).');
   L.push(`// Proyecto: ${project.name}`);
-  L.push(`// Endpoints: ${calls.length}`);
+  L.push(`// Endpoints: ${calls.length} llamadas observadas → ${opMeta.length} operaciones`);
   L.push('//');
-  L.push('// Cada función replica una llamada observada en el tráfico. Los valores');
-  L.push('// observados van como valores por defecto: pasa los tuyos al llamar.');
-  L.push('// Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
-  L.push('// HTTP incluyen estado, ruta y el cuerpo de la respuesta del servidor.');
-  L.push('// La URL base es configurable con setBaseUrl().');
+  L.push('// UNA función por operación (las variantes capturadas se consolidan).');
+  L.push('// Respuestas 204/205/304 → null. Timeout y reintentos configurables');
+  L.push('// con createApiClient(). Respuestas JSON validadas en runtime.');
   L.push('');
+  // ---- errores tipados ----
+  L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
+  L.push('export class ApiError extends Error {');
+  L.push('  constructor(status, path, body, requestId = null) {');
+  L.push('    super(`HTTP ${status} en ${path}${requestId ? ` [${requestId}]` : ""}`);');
+  L.push('    this.name = "ApiError";');
+  L.push('    this.status = status;');
+  L.push('    this.path = path;');
+  L.push('    this.body = body; // truncado: redacta datos sensibles antes de registrar');
+  L.push('    this.requestId = requestId;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  L.push('/** La petición superó el timeout configurado. */');
+  L.push('export class ApiTimeoutError extends Error {');
+  L.push('  constructor(path, timeoutMs) {');
+  L.push('    super(`Timeout de ${timeoutMs} ms en ${path}`);');
+  L.push('    this.name = "ApiTimeoutError";');
+  L.push('    this.path = path;');
+  L.push('    this.timeoutMs = timeoutMs;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  L.push('/** La respuesta no es JSON válido cuando el contrato espera JSON. */');
+  L.push('export class ApiParseError extends Error {');
+  L.push('  constructor(path, causa) {');
+  L.push('    super(`Respuesta no parseable como JSON en ${path}: ${causa}`);');
+  L.push('    this.name = "ApiParseError";');
+  L.push('    this.path = path;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  L.push('/** La respuesta no tiene la forma observada (contrato cambiado). */');
+  L.push('export class ApiValidationError extends Error {');
+  L.push('  constructor(path, issues) {');
+  L.push('    super(`Respuesta de ${path} no coincide con el contrato observado: ${issues.join("; ")}`);');
+  L.push('    this.name = "ApiValidationError";');
+  L.push('    this.path = path;');
+  L.push('    this.issues = issues;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  // ---- validador tolerante ----
+  L.push('/**');
+  L.push(' * Valida la respuesta contra la forma observada mergeada. Solo son');
+  L.push(' * error los campos requeridos ausentes o con tipo incompatible; los');
+  L.push(' * opcionales pueden faltar o ser null; los campos extra se aceptan.');
+  L.push(' */');
+  L.push('function validate(value, shape, path, issues) {');
+  L.push('  if (shape === null || shape === undefined) return;');
+  L.push('  if (Array.isArray(shape)) {');
+  L.push('    if (!shape.includes(typeof value)) issues.push(`${path}: esperaba ${shape.join("|")}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if (typeof shape === "string") {');
+  L.push('    if (typeof value !== shape) issues.push(`${path}: esperaba ${shape}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__opt" in shape) {');
+  L.push('    if (value === undefined || value === null) {');
+  L.push('      if (value === null && !shape.__nullable) issues.push(`${path}: null no observado`);');
+  L.push('      return;');
+  L.push('    }');
+  L.push('    validate(value, shape.__opt, path, issues);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__array" in shape) {');
+  L.push('    if (!Array.isArray(value)) {');
+  L.push('      issues.push(`${path}: esperaba array, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('      return;');
+  L.push('    }');
+  L.push('    value.forEach((item, i) => validate(item, shape.__array, `${path}[${i}]`, issues));');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if (typeof value !== "object" || value === null || Array.isArray(value)) {');
+  L.push('    issues.push(`${path}: esperaba objeto, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  for (const key of Object.keys(shape)) {');
+  L.push('    const sub = shape[key];');
+  L.push('    const optional = sub !== null && typeof sub === "object" && !Array.isArray(sub) && "__opt" in sub;');
+  L.push('    if (!(key in value) || value[key] === undefined) {');
+  L.push('      if (!optional) issues.push(`${path}.${key}: falta en la respuesta`);');
+  L.push('    } else {');
+  L.push('      validate(value[key], sub, `${path}.${key}`, issues);');
+  L.push('    }');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  // ---- factory ----
+  L.push('/** Cliente configurable por instancia. */');
+  L.push('export function createApiClient(opts) {');
+  L.push('  const baseUrl = new URL(opts.baseUrl); // valida el formato');
+  L.push('  const timeoutMs = opts.timeoutMs ?? 10000;');
+  L.push('  const retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
+  L.push('  const doFetch = opts.fetchImpl ?? fetch;');
+  L.push('  const base = baseUrl.origin + baseUrl.pathname.replace(/\\/$/, "");');
+  L.push('  const RETRYABLE = new Set([429, 502, 503, 504]);');
+  L.push('  const MAX_ERROR_BODY = 2048;');
+  L.push('  async function request(method, path, shape, init = {}) {');
+  L.push('    const url = new URL(path, base + "/");');
+  L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) url.searchParams.set(k, v);');
+  L.push('    const idempotent = method === "GET" || method === "HEAD";');
+  L.push('    const maxAttempts = idempotent ? retries + 1 : 1;');
+  L.push('    let lastError;');
+  L.push('    for (let attempt = 1; attempt <= maxAttempts; attempt++) {');
+  L.push('      const userSignal = init.signal;');
+  L.push('      const timeoutCtrl = timeoutMs > 0 ? new AbortController() : null;');
+  L.push('      const timer = timeoutMs > 0 ? setTimeout(() => timeoutCtrl.abort(), timeoutMs) : null;');
+  L.push('      const onUserAbort = () => timeoutCtrl?.abort();');
+  L.push('      userSignal?.addEventListener("abort", onUserAbort, { once: true });');
+  L.push('      let resp;');
+  L.push('      try {');
+  L.push('        resp = await doFetch(url, {');
+  L.push('          ...init,');
+  L.push('          method,');
+  L.push('          signal: timeoutCtrl ? timeoutCtrl.signal : userSignal,');
+  L.push('          headers: {');
+  if (withCookies) L.push('            ...(COOKIE ? { Cookie: COOKIE } : {}),');
+  L.push('            ...(init.headers || {}),');
+  L.push('          },');
+  L.push('        });');
+  L.push('      } catch (err) {');
+  L.push('        if (timer) clearTimeout(timer);');
+  L.push('        if (userSignal?.aborted) throw err;');
+  L.push('        if (timeoutCtrl?.signal.aborted) {');
+  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, timeoutMs); continue; }');
+  L.push('          throw new ApiTimeoutError(path, timeoutMs);');
+  L.push('        }');
+  L.push('        if (idempotent && attempt < maxAttempts) { lastError = err; continue; }');
+  L.push('        throw err;');
+  L.push('      } finally {');
+  L.push('        if (timer) clearTimeout(timer);');
+  L.push('        userSignal?.removeEventListener("abort", onUserAbort);');
+  L.push('      }');
+  L.push('      // 304 no es "ok" para fetch pero SÍ es respuesta válida sin cuerpo');
+  L.push('      if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null;');
+  L.push('      if (!resp.ok) {');
+  L.push('        const requestId = resp.headers.get("x-request-id") ?? resp.headers.get("request-id");');
+  L.push('        let detail = "";');
+  L.push('        try { detail = (await resp.text()).slice(0, MAX_ERROR_BODY); } catch {}');
+  L.push('        const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
+  L.push('        if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
+  L.push('          const ra = Number(resp.headers.get("retry-after")) * 1000;');
+  L.push('          const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
+  L.push('          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
+  L.push('          lastError = err;');
+  L.push('          continue;');
+  L.push('        }');
+  L.push('        throw err;');
+  L.push('      }');
+  L.push('      // cuerpo vacío: texto primero, sin fiarse de content-length');
+  L.push('      const text = await resp.text();');
+  L.push('      if (!text) return null;');
+  L.push('      const ct = (resp.headers.get("content-type") ?? "").toLowerCase();');
+  L.push('      const isJson = ct.includes("json") || ct.includes("+json");');
+  L.push('      if (isJson || shape !== null) {');
+  L.push('        let data;');
+  L.push('        try {');
+  L.push('          data = JSON.parse(text);');
+  L.push('        } catch (err) {');
+  L.push('          throw new ApiParseError(path, err.message);');
+  L.push('        }');
+  L.push('        const issues = [];');
+  L.push('        validate(data, shape, "$", issues);');
+  L.push('        if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
+  L.push('        return data;');
+  L.push('      }');
+  L.push('      return text;');
+  L.push('    }');
+  L.push('    throw lastError;');
+  L.push('  }');
+  L.push('  return { baseUrl: base, request };');
+  L.push('}');
+  L.push('');
+  // ---- compat global ----
   L.push(`export let BASE_URL = ${JSON.stringify(host || 'https://example.com')};`);
   L.push('');
-  L.push('/** Cambia la URL base (p. ej. para apuntar a staging o a un proxy). */');
+  L.push('/** @deprecated Usa createApiClient({ baseUrl }) por instancia. */');
   L.push('export function setBaseUrl(url) {');
-  L.push('  BASE_URL = url.replace(/\\/$/, "");');
+  L.push('  BASE_URL = new URL(url).toString().replace(/\\/$/, "");');
   L.push('}');
   if (withCookies) {
     L.push(`const COOKIE = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
   }
   L.push('');
-  // helper central
-  L.push('async function request(path, init = {}) {');
-  L.push('  const resp = await fetch(BASE_URL + path, {');
-  L.push('    ...init,');
-  L.push('    headers: {');
-  if (withCookies) L.push('      ...(COOKIE ? { Cookie: COOKIE } : {}),');
-  L.push('      ...(init.headers || {}),');
-  L.push('    },');
-  L.push('  });');
-  L.push('  // 304 no es "ok" para fetch pero SÍ es una respuesta sin cuerpo válida:');
-  L.push('  // comprobarlo ANTES de lanzar el error');
-  L.push('  if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null;');
-  L.push('  if (!resp.ok) {');
-  L.push('    let detail = "";');
-  L.push('    try { detail = await resp.text(); } catch {}');
-  L.push('    throw new Error(`HTTP ${resp.status} en ${path}: ${detail.slice(0, 300)}`);');
-  L.push('  }');
-  L.push('  if (resp.headers.get("content-length") === "0") return null;');
-  L.push('  const ct = resp.headers.get("content-type") || "";');
-  L.push('  return ct.includes("json") ? await resp.json() : await resp.text();');
-  L.push('}');
+  L.push('const defaultClient = createApiClient({ baseUrl: BASE_URL });');
   L.push('');
-  for (const c of calls) {
-    const fn = camel(names.get(c.id));
-    const pp = pathParams(c);
-    const qk = Object.keys(c.query || {});
+  // ---- shapes ----
+  for (const m of opMeta) {
+    if (!m.shape) continue;
+    L.push(`// Esquema mergeado de ${m.key}`);
+    L.push(`const SHAPE_${pascal(m.fn)} = ${JSON.stringify(m.shape)};`);
+    L.push('');
+  }
+  // ---- una función por operación ----
+  for (const m of opMeta) {
+    const c = m.group[0];
+    const pp = m.pp;
+    const qk = [...new Set(m.group.flatMap(g => Object.keys(g.query || {})))];
     const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
     const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
-    // un solo namespace de argumentos para query + ruta + cuerpo plano
     const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
     const am = argMapper(allKeys);
     const ca = k => camel(am.get(k));
-    // los valores del cuerpo conservan su tipo observado (qty = 2, no "2")
     const defaults = allKeys.map(k => {
       const isBodyKey = flatBody && k in flatBody;
       const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
       return `${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`;
     });
-    if (!flatBody && bodyJson !== null) {
-      defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
-    }
-    L.push(`// ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
-    L.push(`export async function ${fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
-    if (qk.length) {
-      L.push(`  const qs = new URLSearchParams({ ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} }).toString();`);
-    }
-    const ppTemplate = pp.length
-      ? urlPath(c).split('/').map((seg, i) => {
+    if (!flatBody && bodyJson !== null) defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
+    defaults.push('signal');
+    const variants = m.group.length > 1 ? `, consolida ${m.group.length} llamadas` : '';
+    L.push(`// ${m.key}${variants} — estado observado ${c.status ?? '?'}`);
+    L.push(`export async function ${m.fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
+    const pathExpr = pp.length
+      ? '`' + urlPath(c).split('/').map((seg, i) => {
           const prm = pp.find(p => p.idx === i);
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
-        }).join('/')
-      : null;
-    if (ppTemplate && qk.length) {
-      L.push(`  const path = \`${ppTemplate}\`;`);
-      L.push('  return request(`${path}?${qs}`, {');
-    } else if (qk.length) {
-      L.push(`  return request(\`${urlPath(c)}?\${qs}\`, {`);
-    } else if (ppTemplate) {
-      L.push(`  return request(\`${ppTemplate}\`, {`);
-    } else {
-      L.push(`  return request(${JSON.stringify(urlPath(c))}, {`);
+        }).join('/') + '`'
+      : JSON.stringify(urlPath(c));
+    L.push(`  return defaultClient.request(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shape ? 'SHAPE_' + pascal(m.fn) : 'null'}, {`);
+    if (qk.length) {
+      L.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
     }
-    L.push(`    method: ${JSON.stringify(c.method)},`);
     const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
       L.push('    headers: {');
@@ -475,28 +661,32 @@ export function genJavaScript(project) {
     } else if (c.requestBody) {
       L.push(`    body: ${JSON.stringify(c.requestBody)},`);
     }
+    L.push('    signal,');
     L.push('  });');
     L.push('}');
     L.push('');
   }
   return [
     { name: 'api_client.mjs', language: 'javascript', content: L.join('\n') },
-    { name: 'demo.mjs', language: 'javascript', content: genJsDemo(calls, names) },
+    { name: 'demo.mjs', language: 'javascript', content: genJsDemo(opMeta) },
   ];
 }
 
-/** Demo ejecutable JS: invoca TODOS los endpoints (prueba de integración). */
-function genJsDemo(calls, names) {
+/** Demo seguro JS: solo lectura por defecto; --write para incluir los POST. */
+function genJsDemo(opMeta) {
   const L = [];
-  L.push('// Demo de integración: llama a todos los endpoints del cliente generado.');
-  L.push('// Ejecutar: node demo.mjs   (npm run demo si añades el script)');
-  L.push(`import { ${calls.map(c => camel(names.get(c.id))).join(', ')} } from "./api_client.mjs";`);
+  L.push('// Smoke test del cliente generado.');
+  L.push('// Por defecto SOLO LECTURA (sin POST/PUT/DELETE). Usa --write para incluir escrituras.');
+  L.push('import process from "node:process";');
+  L.push(`import { ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
+  L.push('');
+  L.push('const WRITE = process.argv.includes("--write");');
   L.push('');
   L.push('async function main() {');
   L.push('  const endpoints = [');
-  calls.forEach(c => {
-    const fn = camel(names.get(c.id));
-    const pp = pathParams(c);
+  for (const m of opMeta) {
+    const c = m.group[0];
+    const pp = m.pp;
     const qk = Object.keys(c.query || {});
     const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
     const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
@@ -506,25 +696,38 @@ function genJsDemo(calls, names) {
     for (const k of qk) parts.push(`${ca(k)}: ${JSON.stringify(s(c.query[k]))}`);
     for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
     if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
-    const call = parts.length ? `${fn}({ ${parts.join(', ')} })` : `${fn}()`;
-    L.push(`  ["${c.method} ${urlPath(c)}", () => ${call}],`);
-  });
+    const call = parts.length ? `${m.fn}({ ${parts.join(', ')} })` : `${m.fn}()`;
+    const write = c.method !== 'GET' && c.method !== 'HEAD';
+    L.push(`  { label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
+  }
   L.push('  ];');
+  L.push('  const plan = endpoints.filter((e) => !e.write || WRITE);');
+  L.push('  if (!WRITE && endpoints.some((e) => e.write)) {');
+  L.push('    console.log(`Modo solo-lectura: ${endpoints.filter((e) => e.write).length} escrituras omitidas (--write para incluirlas)`);');
+  L.push('  }');
   L.push('  let ok = 0;');
   L.push('  let fail = 0;');
-  L.push('  for (const [label, invoke] of endpoints) {');
+  L.push('  const latencias = [];');
+  L.push('  for (const { label, write, invoke } of plan) {');
+  L.push('    const t0 = Date.now();');
   L.push('    try {');
   L.push('      const data = await invoke();');
-  L.push('      const resumen = data === null ? "204/304 → null" : JSON.stringify(data).slice(0, 120);');
-  L.push('      console.log(`OK   ${label} → ${resumen}`);');
+  L.push('      const ms = Date.now() - t0;');
+  L.push('      latencias.push(ms);');
+  L.push('      const resumen = data === null ? "sin cuerpo (204/304) → null" : JSON.stringify(data).slice(0, 100);');
+  L.push('      console.log(`OK   ${label} (${ms} ms)${write ? " [write]" : ""} → ${resumen}`);');
   L.push('      ok++;');
   L.push('    } catch (e) {');
-  L.push('      console.error(`FAIL ${label} → ${e.message.slice(0, 160)}`);');
+  L.push('      const ms = Date.now() - t0;');
+  L.push('      console.error(`FAIL ${label} (${ms} ms) → ${e.message.slice(0, 160)}`);');
   L.push('      fail++;');
   L.push('    }');
+  L.push('    await new Promise((r) => setTimeout(r, 300)); // rate-limit amable');
   L.push('  }');
-  L.push('  console.log(`\\n${ok} OK, ${fail} FAIL de ${endpoints.length} endpoints`);');
-  L.push('  if (fail > 0) throw new Error(`${fail} endpoint(s) fallaron`);');
+  L.push('  const p50 = latencias.length ? latencias.sort((a, b) => a - b)[Math.floor(latencias.length / 2)] : 0;');
+  L.push('  const p95 = latencias.length ? latencias[Math.floor(latencias.length * 0.95)] : 0;');
+  L.push('  console.log(`\n${ok} OK, ${fail} FAIL de ${plan.length} operaciones · p50 ${p50} ms, p95 ${p95} ms`);');
+  L.push('  if (fail > 0) throw new Error(`${fail} operación(es) fallaron`);');
   L.push('}');
   L.push('');
   L.push('main().catch((e) => {');
@@ -594,51 +797,249 @@ function tsTypeName(call, names) {
   return pascal(fn) + 'Response';
 }
 
+/* ---------- Consolidación de variantes (una función por operación) ---------- */
+
+/**
+ * Subsecciones CONSTANTES del proyecto. Criterio: un valor con guiones en
+ * la posición i es subsección fija (read-chapters, list-stats, reviews…)
+ * si se repite en esa posición ante ≥2 valores distintos de la posición
+ * anterior (que por tanto es variable). Los slugs del recurso anterior no
+ * se ven afectados porque cada slug aparece en una sola posición.
+ * Se calcula una vez por proyecto.
+ */
+function fixedSegments(calls) {
+  const byPath = calls.map(c => urlPath(c).split('/'));
+  // prefijo (join de segmentos 1..i-1) → valores en posición i
+  const atDepth = new Map(); // i → Map(valor → Set(prefijos))
+  for (const segs of byPath) {
+    for (let i = 1; i < segs.length; i++) {
+      if (!atDepth.has(i)) atDepth.set(i, new Map());
+      const m = atDepth.get(i);
+      if (!m.has(segs[i])) m.set(segs[i], new Set());
+      // prefijo parametrizado a groso modo: segmentos previos sin slugs seguros
+      // usamos el prefijo tal cual; la agrupación por prefijo real no es
+      // necesaria si comparamos por (posición, valor) global
+      m.get(segs[i]).add(segs.slice(0, i).join('/'));
+    }
+  }
+  const fixedTails = new Set();
+  for (const [i, vals] of atDepth) {
+    for (const [v, prefixes] of vals) {
+      // el valor v aparece en la posición i tras ≥2 prefijos distintos →
+      // es subsección que convive con una posición anterior variable
+      if (prefixes.size >= 2 && /^[a-z0-9]+(-[a-z0-9]+)+$/i.test(v)) {
+        fixedTails.add(v);
+      }
+    }
+  }
+  return { fixedTails };
+}
+
+/**
+ * Plantilla de ruta de una llamada: los segmentos variables (IDs, slugs)
+ * sustituidos por marcadores. /api/mangas/one-piece → /api/mangas/{mangas}.
+ * Los segmentos que son subsección constante del proyecto (read-chapters,
+ * list-stats tras un slug) NO se parametrizan.
+ */
+function routeTemplate(call, ctx) {
+  const pp = pathParams(call);
+  const segs = urlPath(call).split('/');
+  const ppFiltered = ctx
+    ? pp.filter(p => !ctx.fixedTails.has(p.value))
+    : pp;
+  return segs.map((seg, i) => {
+    const prm = ppFiltered.find(p => p.idx === i);
+    return prm ? `{${prm.name}}` : seg;
+  }).join('/');
+}
+
+/**
+ * Operación = method + plantilla de ruta. Las llamadas capturadas que
+ * comparten operación (getApiMangas…getApiMangas21) se consolidan en UNA
+ * función con la unión de parámetros y la forma de respuesta mergeada.
+ */
+function operations(calls) {
+  const ctx = fixedSegments(calls);
+  const ops = new Map();
+  for (const c of calls) {
+    const key = `${c.method} ${routeTemplate(c, ctx)}`;
+    if (!ops.has(key)) ops.set(key, []);
+    ops.get(key).push(c);
+  }
+  return [...ops.entries()].map(([key, group]) => ({ key, group }));
+}
+
+/**
+ * Une las formas observadas de todas las variantes de una operación:
+ * una clave que está en TODAS las variantes con el mismo tipo primitivo es
+ * REQUERIDA; si falta en alguna, tiene tipos distintos o fue null alguna
+ * vez, queda OPCIONAL (__opt) / NULLABLE. Los arrays unen el shape del
+ * elemento. Devuelve null si no hay nada que unir.
+ */
+function mergeShapes(shapes) {
+  const valid = shapes.filter(sh => sh !== null && sh !== undefined);
+  if (!valid.length) return null;
+  if (valid.length === 1) return valid[0];
+  const out = {};
+  const keys = new Set(valid.flatMap(sh => Object.keys(sh)));
+  for (const k of keys) {
+    const present = valid.filter(sh => sh[k] !== undefined && sh[k] !== null);
+    const anyNull = valid.some(sh => sh[k] === null);
+    const always = present.length === valid.length;
+    const parts = present.map(sh => sh[k]);
+    if (parts.every(p => typeof p === 'string')) {
+      // tipos primitivos: igual en todas → requerido; si difiere → unión opcional
+      const types = [...new Set(parts)];
+      if (types.length === 1) {
+        out[k] = (always && !anyNull) ? types[0] : { __opt: types[0], __nullable: anyNull };
+      } else {
+        out[k] = { __opt: types, __nullable: anyNull };
+      }
+    } else if (parts.every(p => p && typeof p === 'object' && '__array' in p)) {
+      // arrays: une el shape del elemento entre variantes
+      const mergedElem = mergeShapes(parts.map(p => (p.__array && typeof p.__array === 'object') ? p.__array : null));
+      const arr = mergedElem === null ? null : { __array: mergedElem };
+      if (always && !anyNull) out[k] = arr ?? { __array: null };
+      else out[k] = { __opt: arr, __nullable: anyNull };
+    } else if (parts.every(p => p && typeof p === 'object' && !Array.isArray(p) && !('__array' in p) && !('__opt' in p))) {
+      // objetos anidados: merge recursivo
+      const merged = mergeShapes(parts);
+      if (always && !anyNull) out[k] = merged;
+      else out[k] = { __opt: merged, __nullable: anyNull };
+    } else {
+      // mixto (p. ej. string en una variante, objeto en otra): opcional unknown
+      out[k] = { __opt: null, __nullable: true };
+    }
+  }
+  return out;
+}
+
+/**
+ * Tipo TS DERIVADO del shape runtime (fuente única: el shape manda).
+ * Soporta __opt (campo opcional), uniones [string, number] y __nullable.
+ */
+function typeFromShape(sh, depth = 0) {
+  if (sh === null || sh === undefined) return 'unknown';
+  if (typeof sh === 'string') return sh;
+  if (Array.isArray(sh)) return sh.map(x => typeFromShape(x, depth + 1)).join(' | ');
+  if ('__array' in sh) {
+    const inner = typeFromShape(sh.__array, depth + 1);
+    return inner === 'unknown' ? 'unknown[]' : `${inner}[]`;
+  }
+  if ('__opt' in sh) {
+    let base = typeFromShape(sh.__opt, depth + 1);
+    if (sh.__nullable) base += ' | null';
+    return base;
+  }
+  if (depth > 6) return 'unknown';
+  const entries = Object.entries(sh).map(([k, v]) => {
+    const opt = v && typeof v === 'object' && !Array.isArray(v) && ('__opt' in v || '__nullable' in v);
+    const t = typeFromShape(v, depth + 1);
+    return `${JSON.stringify(k)}${opt ? '?' : ''}: ${t}`;
+  });
+  return entries.length ? `{\n    ${entries.join(';\n    ')};\n  }` : 'Record<string, never>';
+}
+
+
 export function genTypeScript(project) {
   const calls = project.selectedCalls;
-  const names = fnNames(calls);
   const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
+  // consolidación: UNA función por operación (method + plantilla de ruta)
+  const ops = operations(calls);
+  const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
+
+  // por operación: nombre de función desde la PLANTILLA (no del slug de la
+  // primera variante), shape mergeado, tipo de retorno
+  const ctx = fixedSegments(calls);
+  const opMeta = ops.map(({ key, group }) => {
+    const first = group[0];
+    // nombre desde la plantilla: GET /api/mangas/{mangas}/read-chapters
+    //   → get_api_mangas_read_chapters; con marcador: …_by_{param}
+    const [method, tpl] = key.split(' ');
+    const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
+    const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
+      .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
+    const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
+    const fn = camel(safeName(withMarker || fnName(first)));
+    const pp = pathParams(first).filter(p => !ctx.fixedTails.has(p.value));
+    const wantsJson = group.some(hasJsonResp);
+    const shape = wantsJson
+      ? mergeShapes(group.filter(hasJsonResp).map(c => shapeOf(tryParseJson(c.responseBody) ?? {})))
+      : null;
+    const retType = wantsJson ? pascal(fn) + 'Response' : (group.some(isNoBodyStatus) ? 'null' : 'string');
+    return { key, group, fn, pp, shape, wantsJson, retType };
+  });
+  // nombres únicos entre operaciones
+  const used = new Set();
+  for (const m of opMeta) {
+    let n = m.fn, i = 2;
+    while (used.has(n)) n = `${m.fn}${i++}`;
+    used.add(n);
+    m.fn = n;
+    m.typeName = pascal(n) + 'Response';
+  }
+
   const L = [];
   L.push('/**');
   L.push(' * Cliente API generado con rae-web (modo manual).');
   L.push(` * Proyecto: ${project.name}`);
-  L.push(` * Endpoints: ${calls.length}`);
+  L.push(` * Endpoints: ${calls.length} llamadas observadas → ${opMeta.length} operaciones`);
   L.push(' *');
-  L.push(' * Cada función replica una llamada observada en el tráfico. Los valores');
-  L.push(' * observados van como valores por defecto: pasa los tuyos al llamar.');
-  L.push(' * Las respuestas sin cuerpo (204/205/304) devuelven null. Los errores');
-  L.push(' * HTTP (ApiError) incluyen estado, ruta y cuerpo de la respuesta.');
-  L.push(' * Cada respuesta JSON se VALIDA en runtime contra la forma observada');
-  L.push(' * (ApiValidationError si el servidor cambia el contrato).');
+  L.push(' * UNA función por operación: las llamadas que comparten método y ruta');
+  L.push(' * se consolidan con la unión de sus parámetros (los valores observados');
+  L.push(' * van como defecto). Respuestas 204/205/304 → null. Errores tipados:');
+  L.push(' * ApiError (HTTP), ApiTimeoutError, ApiParseError, ApiValidationError.');
+  L.push(' * Cada respuesta JSON se valida en runtime contra la forma observada');
+  L.push(' * (los campos que no estaban en todas las capturas son opcionales).');
   L.push(' */');
   L.push('');
-  // URL base configurable: importable para leerla, setBaseUrl() para cambiarla
-  L.push(`export let BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
-  L.push('');
-  L.push('/** Cambia la URL base (p. ej. para apuntar a staging o a un proxy). */');
-  L.push('export function setBaseUrl(url: string): void {');
-  L.push('  BASE_URL = url.replace(/\\/$/, "");');
+  // ---- configuración: factory por instancia + compat global ----
+  L.push('/** Configuración del cliente (una instancia por app/tenant). */');
+  L.push('export interface ApiClientOptions {');
+  L.push('  /** URL base absoluta (https://…). Se valida con new URL(). */');
+  L.push('  baseUrl: string;');
+  L.push('  /** Timeout por petición en ms (por defecto 10000). 0 lo desactiva. */');
+  L.push('  timeoutMs?: number;');
+  L.push('  /** Reintentos máximos para GET/HEAD ante 429/502/503/504 (0–3, def. 1). */');
+  L.push('  retries?: number;');
+  L.push('  /** fetch inyectable (tests, proxies, undici). */');
+  L.push('  fetchImpl?: typeof fetch;');
   L.push('}');
-  if (withCookies) {
-    L.push('');
-    L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
-  }
   L.push('');
-  // errores
-  L.push('/** Error HTTP: incluye estado, ruta y el cuerpo de la respuesta. */');
+  // ---- errores ----
+  L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
   L.push('export class ApiError extends Error {');
   L.push('  constructor(');
   L.push('    public readonly status: number,');
   L.push('    public readonly path: string,');
+  L.push('    /** Cuerpo truncado a 2 KB. Redacta datos sensibles antes de registrar. */');
   L.push('    public readonly body: string,');
+  L.push('    /** Id de correlación si el servidor envió x-request-id / request-id. */');
+  L.push('    public readonly requestId: string | null = null,');
   L.push('  ) {');
-  L.push('    super(`HTTP ${status} en ${path}${body ? `: ${body.slice(0, 300)}` : ""}`);');
+  L.push('    super(`HTTP ${status} en ${path}${requestId ? ` [${requestId}]` : ""}`); // sin cuerpo: evita filtrar datos en logs');
   L.push('    this.name = "ApiError";');
   L.push('  }');
   L.push('}');
   L.push('');
-  L.push('/** La respuesta no tiene la forma observada cuando se capturó el tráfico. */');
+  L.push('/** La petición superó el timeout configurado. */');
+  L.push('export class ApiTimeoutError extends Error {');
+  L.push('  constructor(public readonly path: string, public readonly timeoutMs: number) {');
+  L.push('    super(`Timeout de ${timeoutMs} ms en ${path}`);');
+  L.push('    this.name = "ApiTimeoutError";');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  L.push('/** La respuesta no es JSON válido cuando el contrato espera JSON. */');
+  L.push('export class ApiParseError extends Error {');
+  L.push('  constructor(public readonly path: string, public readonly causa: string) {');
+  L.push('    super(`Respuesta no parseable como JSON en ${path}: ${causa}`);');
+  L.push('    this.name = "ApiParseError";');
+  L.push('  }');
+  L.push('}');
+  L.push('');
+  L.push('/** La respuesta no tiene la forma observada (contrato cambiado). */');
   L.push('export class ApiValidationError extends Error {');
   L.push('  constructor(');
   L.push('    public readonly path: string,');
@@ -649,14 +1050,33 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
-  // validador runtime de formas
-  L.push('type Shape = null | "string" | "number" | "boolean" | { __array: Shape } | { [k: string]: Shape };');
+  // ---- shapes: esquema runtime con opcionales ----
+  L.push('/** Esquema de forma: {__array} = array, {__opt} = campo opcional/nullable. */');
+  L.push('type Shape = null | "string" | "number" | "boolean" | string[]');
+  L.push('  | { __array: Shape } | { __opt: Shape; __nullable?: boolean } | { [k: string]: Shape };');
   L.push('');
-  L.push('/** Valida en runtime que la respuesta tenga la forma observada. */');
+  L.push('/**');
+  L.push(' * Valida la respuesta contra la forma observada mergeada. Tolerante por');
+  L.push(' * diseño: solo son error los campos REQUERIDOS ausentes o con tipo');
+  L.push(' * incompatible; los opcionales (? en el tipo) pueden faltar o ser null;');
+  L.push(' * los campos extra del servidor se aceptan (evolución compatible).');
+  L.push(' */');
   L.push('function validate(value: unknown, shape: Shape, path: string, issues: string[]): void {');
   L.push('  if (shape === null || shape === undefined) return;');
+  L.push('  if (Array.isArray(shape)) {');
+  L.push('    if (!shape.includes(typeof value as never)) issues.push(`${path}: esperaba ${shape.join("|")}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
   L.push('  if (typeof shape === "string") {');
   L.push('    if (typeof value !== shape) issues.push(`${path}: esperaba ${shape}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__opt" in shape) {');
+  L.push('    if (value === undefined || value === null) {');
+  L.push('      if (value === null && !shape.__nullable) issues.push(`${path}: null no observado`);');
+  L.push('      return;');
+  L.push('    }');
+  L.push('    validate(value, shape.__opt, path, issues);');
   L.push('    return;');
   L.push('  }');
   L.push('  if ("__array" in shape) {');
@@ -673,74 +1093,166 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('  const obj = value as Record<string, unknown>;');
   L.push('  for (const key of Object.keys(shape)) {');
-  L.push('    if (!(key in obj)) issues.push(`${path}.${key}: falta en la respuesta`);');
-  L.push('    else validate(obj[key], (shape as Record<string, Shape>)[key], `${path}.${key}`, issues);');
+  L.push('    const sub = (shape as Record<string, Shape>)[key];');
+  L.push('    const optional = sub !== null && typeof sub === "object" && !Array.isArray(sub) && "__opt" in sub;');
+  L.push('    if (!(key in obj) || obj[key] === undefined) {');
+  L.push('      if (!optional) issues.push(`${path}.${key}: falta en la respuesta`); // opcional: puede faltar');
+  L.push('    } else {');
+  L.push('      validate(obj[key], sub, `${path}.${key}`, issues);');
+  L.push('    }');
   L.push('  }');
   L.push('}');
   L.push('');
-  // helper central
-  L.push('/** Petición central: 204/205/304 → null; ApiError con detalle; JSON validado. */');
-  L.push('async function request<T>(path: string, shape: Shape, init: RequestInit = {}): Promise<T> {');
-  L.push('  const resp = await fetch(BASE_URL + path, {');
-  L.push('    ...init,');
-  L.push('    headers: {');
-  if (withCookies) L.push('      ...(COOKIE ? { Cookie: COOKIE } : {}),');
-  L.push('      ...(init.headers as Record<string, string> | undefined),');
-  L.push('    },');
-  L.push('  });');
-  L.push('  // 304 no es "ok" para fetch pero SÍ es una respuesta sin cuerpo válida:');
-  L.push('  // comprobarlo ANTES de lanzar ApiError');
-  L.push('  if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null as T;');
-  L.push('  if (!resp.ok) {');
-  L.push('    let detail = "";');
-  L.push('    try { detail = await resp.text(); } catch { /* cuerpo ilegible */ }');
-  L.push('    throw new ApiError(resp.status, path, detail);');
-  L.push('  }');
-  L.push('  if (resp.headers.get("content-length") === "0") return null as T;');
-  L.push('  const ct = resp.headers.get("content-type") ?? "";');
-  L.push('  if (!ct.includes("json")) return await resp.text() as T;');
-  L.push('  const data: unknown = await resp.json();');
-  L.push('  const issues: string[] = [];');
-  L.push('  validate(data, shape, "$", issues);');
-  L.push('  if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
-  L.push('  return data as T; // ya validado: la forma coincide con el contrato observado');
+  // ---- transporte: factory por instancia ----
+  L.push('/** Cliente configurado por instancia: baseUrl, timeout, reintentos, fetch. */');
+  L.push('export interface ApiClient {');
+  L.push('  readonly baseUrl: string;');
+  L.push('  /** Transporte central: timeout, reintentos idempotentes, errores tipados. */');
+  L.push('  request<T>(method: string, path: string, shape: Shape, init?: RequestInit & { query?: Record<string, string> }): Promise<T>;');
   L.push('}');
   L.push('');
-  // tipos por endpoint inferidos de la respuesta observada
-  const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
-  const typedCalls = calls.filter(hasJsonResp);
-  const shapeConsts = [];
-  if (typedCalls.length) {
-    L.push('/* Formas observadas (validación runtime) y tipos por endpoint. */');
-    for (const c of typedCalls) {
-      const parsed = tryParseJson(c.responseBody);
-      const tn = tsTypeName(c, names);
-      const shape = shapeOf(parsed !== null ? parsed : {});
-      const constName = 'SHAPE_' + tn;
-      shapeConsts.push([c.id, constName, shape]);
-      L.push(`/** Forma observada de la respuesta de ${c.method} ${urlPath(c)}. */`);
-      L.push(`const ${constName}: Shape = ${JSON.stringify(shape)};`);
+  L.push('const RETRYABLE = new Set([429, 502, 503, 504]);');
+  L.push('const MAX_ERROR_BODY = 2048;');
+  L.push('');
+  L.push('/**');
+  L.push(' * Crea un cliente con configuración propia (evita el global mutable en');
+  L.push(' * apps con varios tenants o en tests concurrentes).');
+  L.push(' */');
+  L.push('export function createApiClient(opts: ApiClientOptions): ApiClient {');
+  L.push('  const baseUrl = new URL(opts.baseUrl); // valida el formato; exige http(s)');
+  L.push('  const timeoutMs = opts.timeoutMs ?? 10_000;');
+  L.push('  const retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
+  L.push('  const doFetch = opts.fetchImpl ?? fetch;');
+  L.push('  const base = baseUrl.origin + baseUrl.pathname.replace(/\\/$/, "");');
+  L.push('');
+  L.push('  async function request<T>(');
+  L.push('    method: string,');
+  L.push('    path: string,');
+  L.push('    shape: Shape,');
+  L.push('    init: RequestInit & { query?: Record<string, string> } = {},');
+  L.push('  ): Promise<T> {');
+  L.push('    const url = new URL(path, base + "/");');
+  L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) url.searchParams.set(k, v);');
+  L.push('    const idempotent = method === "GET" || method === "HEAD";');
+  L.push('    const maxAttempts = idempotent ? retries + 1 : 1;');
+  L.push('    let lastError: unknown;');
+  L.push('    for (let attempt = 1; attempt <= maxAttempts; attempt++) {');
+  L.push('      const userSignal = init.signal;');
+  L.push('      const timeoutCtrl = timeoutMs > 0 ? new AbortController() : null;');
+  L.push('      const timer = timeoutMs > 0');
+  L.push('        ? setTimeout(() => timeoutCtrl!.abort(), timeoutMs)');
+  L.push('        : null;');
+  L.push('      const onUserAbort = () => timeoutCtrl?.abort();');
+  L.push('      userSignal?.addEventListener("abort", onUserAbort, { once: true });');
+  L.push('      let resp: Response;');
+  L.push('      try {');
+  L.push('        resp = await doFetch(url, {');
+  L.push('          ...init,');
+  L.push('          method,');
+  L.push('          signal: timeoutCtrl ? timeoutCtrl.signal : userSignal,');
+  L.push('          headers: {');
+  if (withCookies) L.push('            ...(COOKIE ? { Cookie: COOKIE } : {}),');
+  L.push('            ...(init.headers as Record<string, string> | undefined),');
+  L.push('          },');
+  L.push('        });');
+  L.push('      } catch (err) {');
+  L.push('        // timeout del cliente (abort) vs cancelación del usuario vs red');
+  L.push('        if (timer) clearTimeout(timer);');
+  L.push('        if (userSignal?.aborted) throw err; // el usuario canceló: no reintentar');
+  L.push('        if (timeoutCtrl?.signal.aborted) {');
+  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, timeoutMs); continue; }');
+  L.push('          throw new ApiTimeoutError(path, timeoutMs);');
+  L.push('        }');
+  L.push('        if (idempotent && attempt < maxAttempts) { lastError = err; continue; }');
+  L.push('        throw err;');
+  L.push('      } finally {');
+  L.push('        if (timer) clearTimeout(timer);');
+  L.push('        userSignal?.removeEventListener("abort", onUserAbort);');
+  L.push('      }');
+  L.push('      // 304 no es "ok" para fetch pero SÍ es respuesta válida sin cuerpo');
+  L.push('      if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null as T;');
+  L.push('      if (!resp.ok) {');
+  L.push('        const requestId = resp.headers.get("x-request-id") ?? resp.headers.get("request-id");');
+  L.push('        let detail = "";');
+  L.push('        try { detail = (await resp.text()).slice(0, MAX_ERROR_BODY); } catch { /* ilegible */ }');
+  L.push('        const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
+  L.push('        // reintentos limitados para idempotentes, respetando Retry-After');
+  L.push('        if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
+  L.push('          const ra = Number(resp.headers.get("retry-after")) * 1000;');
+  L.push('          const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
+  L.push('          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
+  L.push('          lastError = err;');
+  L.push('          continue;');
+  L.push('        }');
+  L.push('        throw err;');
+  L.push('      }');
+  L.push('      // cuerpo vacío (200 sin content-length): texto primero, sin confiar en cabeceras');
+  L.push('      const text = await resp.text();');
+  L.push('      if (!text) return null as T;');
+  L.push('      const ct = (resp.headers.get("content-type") ?? "").toLowerCase();');
+  L.push('      const isJson = ct.includes("json") || ct.includes("+json");');
+  L.push('      if (isJson || shape !== null) {');
+  L.push('        let data: unknown;');
+  L.push('        try {');
+  L.push('          data = JSON.parse(text);');
+  L.push('        } catch (err) {');
+  L.push('          throw new ApiParseError(path, (err as Error).message);');
+  L.push('        }');
+  L.push('        const issues: string[] = [];');
+  L.push('        validate(data, shape, "$", issues);');
+  L.push('        if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
+  L.push('        return data as T; // forma validada contra el esquema mergeado');
+  L.push('      }');
+  L.push('      return text as unknown as T;');
+  L.push('    }');
+  L.push('    throw lastError;');
+  L.push('  }');
+  L.push('');
+  L.push('  return { baseUrl: base, request };');
+  L.push('}');
+  L.push('');
+  // ---- compatibilidad global (deprecada) ----
+  L.push(`export let BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
+  L.push('');
+  L.push('/**');
+  L.push(' * @deprecated Configuración global mantenida por compatibilidad. En apps');
+  L.push(' * con varios clientes/tests usa createApiClient({ baseUrl }) por instancia.');
+  L.push(' */');
+  L.push('export function setBaseUrl(url: string): void {');
+  L.push('  BASE_URL = new URL(url).toString().replace(/\\/$/, "");');
+  L.push('}');
+  if (withCookies) {
+    L.push('');
+    L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
+  }
+  L.push('');
+  L.push(`const defaultClient = createApiClient({ baseUrl: BASE_URL });`);
+  L.push('');
+  // ---- tipos y shapes por operación (fuente única: el shape) ----
+  if (opMeta.some(m => m.shape)) {
+    L.push('/* Esquemas runtime (validación) y tipos derivados de ellos. */');
+    for (const m of opMeta) {
+      if (!m.shape) continue;
+      const constName = 'SHAPE_' + m.typeName;
+      m.shapeConst = constName;
+      L.push(`/** Esquema mergeado de ${m.key} (todas las variantes capturadas). */`);
+      L.push(`const ${constName}: Shape = ${JSON.stringify(m.shape)};`);
       L.push('');
-      L.push(`/** Respuesta observada de ${c.method} ${urlPath(c)} (null observado → unknown). */`);
-      L.push(`export interface ${tn} ${tsType(parsed !== null ? parsed : {})};`);
+      L.push(`/** Respuesta de ${m.key}. Campos opcionales: no aparecían en todas las capturas. */`);
+      L.push(`export interface ${m.typeName} ${typeFromShape(m.shape)};`);
       L.push('');
     }
   }
-  // funciones
-  for (const c of calls) {
-    const fn = camel(names.get(c.id));
-    const pp = pathParams(c);
-    const qk = Object.keys(c.query || {});
+  // ---- una función por operación ----
+  for (const m of opMeta) {
+    const c = m.group[0]; // primera variante: defaults observados
+    const pp = m.pp;
+    const qk = [...new Set(m.group.flatMap(g => Object.keys(g.query || {})))];
     const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
     const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
-    const hasType = hasJsonResp(c);
-    const shapeName = shapeConsts.find(x => x[0] === c.id)?.[1];
-    const retType = hasType ? tsTypeName(c, names) : (isNoBodyStatus(c) ? 'null' : 'string');
     const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
     const am = argMapper(allKeys);
     const ca = k => camel(am.get(k));
-    // destructuring con defaults y anotación completa: { limit = "5" }: { limit?: string } = {}
-    // (los valores del cuerpo conservan su tipo observado: qty = 2, no "2")
     const defaults = [];
     const annots = [];
     for (const k of allKeys) {
@@ -750,34 +1262,29 @@ export function genTypeScript(project) {
       annots.push(`${ca(k)}?: ${isBodyKey ? (raw === null ? 'null' : typeof raw) : 'string'}`);
     }
     if (!flatBody && bodyJson !== null) {
-      // cuerpo JSON no plano: payload como objeto sobrescribible con el valor observado
       defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
       annots.push('payload?: Record<string, unknown>');
     }
-    L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
+    // signal y client en las opciones de la función
+    defaults.push('signal');
+    annots.push('signal?: AbortSignal');
+    const variants = m.group.length;
+    const extra = variants > 1
+      ? `, consolidando ${variants} llamadas observadas (unión de parámetros)`
+      : '';
+    L.push(`/** ${m.key}${extra} — estado observado ${c.status ?? '?'}. */`);
     const sigStr = defaults.length ? `{ ${defaults.join(', ')} }: { ${annots.join('; ')} } = {}` : '';
-    L.push(`export async function ${fn}(${sigStr}): Promise<${retType === 'null' ? 'null' : retType}> {`);
-    if (qk.length) {
-      L.push(`  const qs = new URLSearchParams({ ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} }).toString();`);
-    }
-    const ppTemplate = pp.length
-      ? urlPath(c).split('/').map((seg, i) => {
+    L.push(`export async function ${m.fn}(${sigStr}): Promise<${m.retType === 'null' ? 'null' : m.typeName ?? m.retType}> {`);
+    const pathExpr = pp.length
+      ? '`' + urlPath(c).split('/').map((seg, i) => {
           const prm = pp.find(p => p.idx === i);
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
-        }).join('/')
-      : null;
-    const arg = shapeName ? shapeName : 'null';
-    if (ppTemplate && qk.length) {
-      L.push(`  const path = \`${ppTemplate}\`;`);
-      L.push(`  return request<${retType}>(\`\${path}?\${qs}\`, ${arg}, {`);
-    } else if (qk.length) {
-      L.push(`  return request<${retType}>(\`${urlPath(c)}?\${qs}\`, ${arg}, {`);
-    } else if (ppTemplate) {
-      L.push(`  return request<${retType}>(\`${ppTemplate}\`, ${arg}, {`);
-    } else {
-      L.push(`  return request<${retType}>(${JSON.stringify(urlPath(c))}, ${arg}, {`);
+        }).join('/') + '`'
+      : JSON.stringify(urlPath(c));
+    L.push(`  return defaultClient.request<${m.retType === 'null' ? 'null' : m.typeName ?? m.retType}>(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shapeConst || 'null'}, {`);
+    if (qk.length) {
+      L.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
     }
-    L.push(`    method: ${JSON.stringify(c.method)},`);
     const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
       L.push('    headers: {');
@@ -792,15 +1299,14 @@ export function genTypeScript(project) {
     } else if (c.requestBody) {
       L.push(`    body: ${JSON.stringify(c.requestBody)},`);
     }
+    L.push('    signal,');
     L.push('  });');
     L.push('}');
     L.push('');
   }
   return [
     { name: 'api_client.ts', language: 'typescript', content: L.join('\n') },
-    {
-      name: 'demo.ts', language: 'typescript', content: genTsDemo(calls, names),
-    },
+    { name: 'demo.ts', language: 'typescript', content: genTsDemo(opMeta, host) },
     {
       name: 'tsconfig.json', language: 'json', content: JSON.stringify({
         compilerOptions: {
@@ -823,6 +1329,7 @@ export function genTypeScript(project) {
         type: 'module',
         scripts: {
           demo: 'tsx demo.ts',
+          'demo:write': 'tsx demo.ts --write',
           typecheck: 'tsc --noEmit',
         },
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
@@ -831,60 +1338,83 @@ export function genTypeScript(project) {
   ];
 }
 
-/** Demo ejecutable: invoca TODOS los endpoints y muestra el resultado. */
-function genTsDemo(calls, names) {
+/** Demo seguro: solo lectura por defecto; --write para incluir los POST. */
+function genTsDemo(opMeta, host) {
   const L = [];
   L.push('/**');
-  L.push(' * Demo de integración: llama a todos los endpoints del cliente generado');
-  L.push(' * y valida las respuestas en runtime (forma observada). Ejecutar:');
-  L.push(' *   npm install && npm run demo');
+  L.push(' * Smoke test del cliente generado.');
+  L.push(' *');
+  L.push(' * Por defecto SOLO LECTURA: no ejecuta operaciones de escritura (POST/');
+  L.push(' * PUT/DELETE), para poder lanzarlo contra producción sin efectos.');
+  L.push(' *   npm run demo          → solo GET/HEAD, pausa de 300 ms entre llamadas');
+  L.push(' *   npm run demo:write    → incluye POST (usa staging/pruebas: mutan datos)');
   L.push(' */');
+  const fns = opMeta.map(m => m.fn);
+  L.push('import process from "node:process";');
   L.push('import {');
   L.push('  ApiError,');
+  L.push('  ApiParseError,');
+  L.push('  ApiTimeoutError,');
   L.push('  ApiValidationError,');
-  calls.forEach(c => L.push(`  ${camel(names.get(c.id))},`));
+  L.push(`  ${fns.join(', ')},`);
   L.push('} from "./api_client.js";');
   L.push('');
+  L.push('const WRITE: boolean = process.argv.includes("--write");');
+  L.push('');
   L.push('async function main(): Promise<void> {');
-  L.push(`  const endpoints: Array<[string, () => Promise<unknown>]> = [`);
-  calls.forEach((c, i) => {
-    const fn = camel(names.get(c.id));
-    const pp = pathParams(c);
+  L.push('  const endpoints: Array<{ method: string; label: string; write: boolean; invoke: () => Promise<unknown> }> = [');
+  for (const m of opMeta) {
+    const c = m.group[0];
+    const pp = m.pp;
     const qk = Object.keys(c.query || {});
     const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
     const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
     const am = argMapper([...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])]);
     const ca = k => camel(am.get(k));
-    // llamada con valores explícitos = los observados (prueba de integración real)
     const parts = [];
     for (const k of qk) parts.push(`${ca(k)}: ${JSON.stringify(s(c.query[k]))}`);
     for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
     if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
-    const call = parts.length ? `${fn}({ ${parts.join(', ')} })` : `${fn}()`;
-    L.push(`  ["${c.method} ${urlPath(c)}", () => ${call}],`);
-  });
+    const call = parts.length ? `${m.fn}({ ${parts.join(', ')} })` : `${m.fn}()`;
+    const write = c.method !== 'GET' && c.method !== 'HEAD';
+    L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
+  }
   L.push('  ];');
+  L.push('  const plan = endpoints.filter((e) => !e.write || WRITE);');
+  L.push('  if (!WRITE && endpoints.some((e) => e.write)) {');
+  L.push('    console.log(`Modo solo-lectura: ${endpoints.filter((e) => e.write).length} operaciones de escritura omitidas (usa --write para incluirlas)`);');
+  L.push('  }');
   L.push('  let ok = 0;');
   L.push('  let fail = 0;');
-  L.push('  for (const [label, invoke] of endpoints) {');
+  L.push('  const latencias: number[] = [];');
+  L.push('  for (const { label, write, invoke } of plan) {');
+  L.push('    const t0 = Date.now();');
   L.push('    try {');
   L.push('      const data = await invoke();');
-  L.push('      const resumen = data === null ? "204/304 → null" : JSON.stringify(data).slice(0, 120);');
-  L.push('      console.log(`OK   ${label} → ${resumen}`);');
+  L.push('      const ms = Date.now() - t0;');
+  L.push('      latencias.push(ms);');
+  L.push('      const resumen = data === null ? "sin cuerpo (204/304) → null" : JSON.stringify(data).slice(0, 100);');
+  L.push('      console.log(`OK   ${label} (${ms} ms)${write ? " [write]" : ""} → ${resumen}`);');
   L.push('      ok++;');
   L.push('    } catch (e) {');
+  L.push('      const ms = Date.now() - t0;');
   L.push('      if (e instanceof ApiError) {');
-  L.push('        console.error(`FAIL ${label} → HTTP ${e.status}: ${e.body.slice(0, 120)}`);');
+  L.push('        console.error(`FAIL ${label} (${ms} ms) → HTTP ${e.status}${e.requestId ? ` [${e.requestId}]` : ""}`);');
   L.push('      } else if (e instanceof ApiValidationError) {');
-  L.push('        console.error(`FAIL ${label} → contrato: ${e.issues.slice(0, 2).join("; ")}`);');
+  L.push('        console.error(`FAIL ${label} (${ms} ms) → contrato: ${e.issues.slice(0, 2).join("; ")}`);');
+  L.push('      } else if (e instanceof ApiParseError || e instanceof ApiTimeoutError) {');
+  L.push('        console.error(`FAIL ${label} (${ms} ms) → ${e.message}`);');
   L.push('      } else {');
-  L.push('        console.error(`FAIL ${label} → ${(e as Error).message}`);');
+  L.push('        console.error(`FAIL ${label} (${ms} ms) → ${(e as Error).message}`);');
   L.push('      }');
   L.push('      fail++;');
   L.push('    }');
+  L.push('    await new Promise((r) => setTimeout(r, 300)); // rate-limit amable');
   L.push('  }');
-  L.push('  console.log(`\\n${ok} OK, ${fail} FAIL de ${endpoints.length} endpoints`);');
-  L.push('  if (fail > 0) throw new Error(`${fail} endpoint(s) fallaron`);');
+  L.push('  const p50 = latencias.length ? latencias.sort((a, b) => a - b)[Math.floor(latencias.length / 2)] : 0;');
+  L.push('  const p95 = latencias.length ? latencias[Math.floor(latencias.length * 0.95)] : 0;');
+  L.push('  console.log(`\\n${ok} OK, ${fail} FAIL de ${plan.length} operaciones · latencia p50 ${p50} ms, p95 ${p95} ms`);');
+  L.push('  if (fail > 0) throw new Error(`${fail} operación(es) fallaron`);');
   L.push('}');
   L.push('');
   L.push('main().catch((e) => {');
@@ -895,8 +1425,6 @@ function genTsDemo(calls, names) {
   return L.join('\n');
 }
 
-/* ------------------------------------------------------------------ */
-/* Generador Go                                                        */
 /* ------------------------------------------------------------------ */
 
 export function genGo(project) {

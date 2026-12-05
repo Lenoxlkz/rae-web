@@ -196,10 +196,16 @@ test('generador Python produce código ejecutable en estructura', () => {
   assert.ok(code.includes('json=payload'));
 });
 
-test('generador JavaScript usa fetch nativo', () => {
+test('generador JavaScript: transporte endurecido (factory, timeout, retries)', () => {
   const code = GENERATORS.javascript.gen(project)[0].content;
-  assert.ok(code.includes('await fetch('));
-  assert.ok(code.includes('BASE_URL'));
+  assert.ok(code.includes('export function createApiClient'), 'factory por instancia');
+  assert.ok(code.includes('opts.fetchImpl ?? fetch'), 'fetch nativo por defecto, inyectable');
+  assert.ok(code.includes('class ApiTimeoutError'), 'timeout tipado');
+  assert.ok(code.includes('class ApiParseError'), 'error de parseo tipado');
+  assert.ok(code.includes('RETRYABLE'), 'reintentos limitados a códigos transitorios');
+  assert.ok(code.includes('JSON.parse(text)'), 'parseo text-first, sin fiarse de content-length');
+  assert.ok(code.includes('export let BASE_URL'));
+  assert.ok(code.includes('@deprecated'), 'setBaseUrl marcado como deprecated');
 });
 
 test('generador TypeScript: contrato de producción (tipos, 204, params, strict)', () => {
@@ -212,10 +218,10 @@ test('generador TypeScript: contrato de producción (tipos, 204, params, strict)
   // los errores del análisis: sin cast de Promise ni ApiResponse imprecisa
   assert.ok(!code.includes('as ApiResponse'));
   assert.ok(!code.includes('ApiResponse'));
-  // request central con await y manejo de 204
-  assert.ok(code.includes('async function request<'));
-  assert.ok(code.includes('await resp.json()'));
-  assert.ok(code.includes('resp.status === 204'));
+  // transporte central: factory, timeout, parseo text-first y manejo de 204
+  assert.ok(code.includes('export function createApiClient'));
+  assert.ok(code.includes('JSON.parse(text)'), 'parseo text-first');
+  assert.ok(code.includes('resp.status === 304 || resp.status === 204 || resp.status === 205'));
   // validación runtime: los as T van precedidos de validate()
   assert.ok(code.includes('function validate('));
   assert.ok(code.includes('class ApiValidationError'));
@@ -225,7 +231,7 @@ test('generador TypeScript: contrato de producción (tipos, 204, params, strict)
   // errores con estado, ruta y cuerpo
   assert.ok(code.includes('class ApiError'));
   // query como parámetro con valor por defecto observado
-  assert.ok(code.includes('URLSearchParams'));
+  assert.ok(code.includes('url.searchParams.set'), 'query construida con URL');
   assert.ok(code.includes('limit = "5"'));
   // URL base configurable
   assert.ok(code.includes('export let BASE_URL'));
@@ -261,16 +267,18 @@ test('generador TypeScript: tipos por endpoint, 304→null y slugs de ruta', () 
   ]});
   const files = GENERATORS.typescript.gen(p);
   const code = files[0].content;
-  // tipos inferidos de la respuesta real
-  assert.ok(code.includes('export interface GetUsersResponse'));
+  // tipos DERIVADOS del esquema runtime (fuente única), nombre por plantilla
+  assert.ok(code.includes('export interface GetApiUsersByUserIdResponse'));
   assert.ok(code.includes('"active": boolean'));
+  // campos opcionales cuando la muestra diverge entre variantes
   // 304 → Promise<null>, sin leer el cuerpo
   assert.ok(code.includes('Promise<null>'));
-  // segmento de ruta como parámetro con encode
+  // segmento de ruta como parámetro con encode + cancelación
   assert.ok(code.includes('userId'));
   assert.ok(code.includes('encodeURIComponent'));
-  // slug con guion (one-piece) es parámetro, no constante
-  assert.ok(code.includes('mangas = "one-piece"'));
+  assert.ok(code.includes('signal?: AbortSignal'), 'cancelación expuesta');
+  // slug con guion (one-piece) es parámetro (singular del recurso)
+  assert.ok(code.includes('manga = "one-piece"'));
   // código de idioma tras /lang/ es parámetro
   assert.ok(code.includes('lang = "es"'));
   // los nombres de recurso NO se parametrizan
@@ -339,9 +347,11 @@ test('generadores: nombres únicos ante endpoints duplicados', () => {
   const c1 = new HttpCall({ method: 'GET', url: 'https://a.dev/api/list' });
   const c2 = new HttpCall({ method: 'GET', url: 'https://a.dev/api/list' });
   const p = new Project({ name: 'Dup', calls: [c1, c2] });
+  // TS/JS consolidan las rutas idénticas en UNA función por operación
   const ts = GENERATORS.typescript.gen(p)[0].content;
   assert.ok(ts.includes('async function getApiList('));
-  assert.ok(ts.includes('async function getApiList2('));
+  assert.ok(!ts.includes('getApiList2'), 'las variantes se consolidan, no se duplican');
+  assert.ok(ts.includes('consolidando 2 llamadas'), ' documenta la consolidación');
   const py = GENERATORS.python.gen(p)[0].content;
   assert.ok(py.includes('def get_api_list(') && py.includes('def get_api_list_2('));
 });
@@ -393,6 +403,99 @@ test('generador JavaScript: 304 antes que !resp.ok y setBaseUrl', () => {
     '304 debe comprobarse antes de lanzar el error');
   assert.ok(code.includes('export function setBaseUrl'));
   assert.ok(code.includes('export let BASE_URL'));
+});
+
+test('consolidación: variantes de una misma ruta → UNA función con unión de params', () => {
+  // el caso real del análisis: 21× GET /api/mangas con order/per_page distintos
+  const mk = (order, perPage) => new HttpCall({
+    method: 'GET', url: `https://a.dev/api/mangas?order=${order}&per_page=${perPage}`,
+    query: { order, per_page: perPage },
+    status: 200, mimeType: 'application/json',
+    responseBody: JSON.stringify({ data: [{ id: 1, name: 'x' }], meta: { total: 3 } }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('new', '12'), mk('views', '30'), mk('views_today', '14')] });
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  const fns = ts.match(/export async function (\w+)/g) || [];
+  assert.equal(fns.length, 1, `debe ser 1 función, no ${fns.length}`);
+  assert.ok(ts.includes('consolidando 3 llamadas'));
+  assert.ok(ts.includes('order = "new"'));
+  assert.ok(ts.includes('perPage = "12"'));
+  const js = GENERATORS.javascript.gen(p)[0].content;
+  const jfns = js.match(/export async function (\w+)/g) || [];
+  assert.equal(jfns.length, 1);
+});
+
+test('validación tolerante: campos que no están en todas las variantes son opcionales', () => {
+  const r1 = JSON.stringify({ data: [{ id: 1, name: 'a', cover: 'u' }], links: { first: 'f' } });
+  const r2 = JSON.stringify({ data: [{ id: 2, name: 'b', extra: true }], meta: { total: 5 } });
+  const mk = (o, resp) => new HttpCall({
+    method: 'GET', url: `https://a.dev/api/mangas?order=${o}`, query: { order: o },
+    status: 200, mimeType: 'application/json', responseBody: resp,
+  });
+  const p = new Project({ name: 'T', calls: [mk('new', r1), mk('views', r2)] });
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  assert.ok(ts.includes('"__opt"'), 'shape con opcionales');
+  assert.ok(/"cover"\?:/.test(ts), 'cover opcional en el tipo');
+  assert.ok(/"extra"\?:/.test(ts), 'extra opcional en el tipo');
+  assert.ok(/"links"\?:/.test(ts), 'links opcional en el tipo');
+  assert.ok(/"id": number/.test(ts), 'id requerido (está en ambas)');
+  assert.ok(/"name": string/.test(ts), 'name requerido');
+});
+
+test('subsecciones constantes: read-chapters/list-stats NO se parametrizan', () => {
+  const mk = (slug, tail) => new HttpCall({
+    method: 'GET', url: `https://a.dev/api/mangas/${slug}/${tail}`,
+    status: 200, mimeType: 'application/json', responseBody: '{"data": []}',
+  });
+  const p = new Project({ name: 'T', calls: [
+    mk('slug-uno', 'read-chapters'), mk('slug-dos', 'read-chapters'),
+    mk('slug-uno', 'list-stats'), mk('slug-dos', 'list-stats'),
+  ]});
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  const fns = ts.match(/export async function (\w+)/g) || [];
+  assert.equal(fns.length, 2, '2 operaciones: read-chapters y list-stats');
+  assert.ok(ts.includes('`/api/mangas/${encodeURIComponent(String(manga))}/read-chapters`'));
+  assert.ok(ts.includes('`/api/mangas/${encodeURIComponent(String(manga))}/list-stats`'));
+  assert.ok(ts.includes('manga = "slug-uno"'));
+  assert.ok(!ts.includes('readChapters ='), 'la subsección no es parámetro');
+});
+
+test('demo seguro: read-only por defecto, --write opt-in', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/list', status: 200,
+      mimeType: 'application/json', responseBody: '{"ok": true}' }),
+    new HttpCall({ method: 'POST', url: 'https://a.dev/api/views', status: 204,
+      requestBody: '{"slug": "x"}', requestBodyType: 'json' }),
+  ]});
+  const demoTs = GENERATORS.typescript.gen(p).find(f => f.name === 'demo.ts').content;
+  assert.ok(demoTs.includes('--write'), 'documenta el flag');
+  assert.ok(demoTs.includes('write: true'), 'POST marcado como escritura');
+  assert.ok(demoTs.includes('!e.write || WRITE'), 'omite escrituras sin --write');
+  assert.ok(demoTs.includes('setTimeout(r, 300)'), 'pausa entre llamadas');
+  assert.ok(demoTs.includes('p50'), 'latencias en el resumen');
+  const demoJs = GENERATORS.javascript.gen(p).find(f => f.name === 'demo.mjs').content;
+  assert.ok(demoJs.includes('--write') && demoJs.includes('!e.write || WRITE'));
+});
+
+test('transporte: timeout, signal y reintentos solo idempotentes', () => {
+  const ts = GENERATORS.typescript.gen(project)[0].content;
+  assert.ok(ts.includes('ApiTimeoutError'), 'error de timeout tipado');
+  assert.ok(/timeoutCtrl\??\.abort\(\)/.test(ts), 'AbortController con temporizador');
+  assert.ok(ts.includes('opts.fetchImpl ?? fetch'), 'fetch inyectable');
+  assert.ok(ts.includes('method === "GET" || method === "HEAD"'), 'reintentos SOLO idempotentes');
+  assert.ok(ts.includes('retry-after'), 'respeta Retry-After');
+  assert.ok(ts.includes('MAX_ERROR_BODY'), 'cuerpo de error truncado');
+  assert.ok(ts.includes('x-request-id'), 'requestId de correlación');
+  const msgLine = ts.split('\n').find(l => l.includes('super(`HTTP ${status}'));
+  assert.ok(msgLine && !msgLine.includes('body'), 'message sin cuerpo (higiene de logs)');
+});
+
+test('BASE_URL validada y setBaseUrl deprecado', () => {
+  const ts = GENERATORS.typescript.gen(project)[0].content;
+  assert.ok(ts.includes('export let BASE_URL'));
+  assert.ok(ts.includes('@deprecated'), 'setBaseUrl deprecado');
+  assert.ok(ts.includes('new URL(opts.baseUrl)'), 'factory valida la URL');
+  assert.ok(ts.includes('new URL(url).toString()'), 'setBaseUrl valida también');
 });
 
 test('genBundle empaqueta todo', () => {

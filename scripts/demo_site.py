@@ -61,6 +61,14 @@ fetch('/api/users/42')
             uid = self.path.rsplit("/", 1)[-1].split("?")[0]
             payload = {"id": uid, "name": "Ana Tester", "role": "admin", "active": True}
             self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/mangas"):
+            # listado paginado estilo Laravel: responde a cualquier combinación
+            # de query (order, per_page, lang) para probar la consolidación
+            payload = {
+                "data": [{"id": 1, "title": "One Piece", "cover": "u"}],
+                "meta": {"current_page": 1, "total": 60},
+            }
+            self._send(200, json.dumps(payload), "application/json")
         elif self.path == "/api/views":
             # 204 sin cuerpo: el caso difícil de los clientes generados
             if self.headers.get("Content-Type", "").startswith("application/json"):
