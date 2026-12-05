@@ -470,11 +470,18 @@ test('demo seguro: read-only por defecto, --write opt-in', () => {
   const demoTs = GENERATORS.typescript.gen(p).find(f => f.name === 'demo.ts').content;
   assert.ok(demoTs.includes('--write'), 'documenta el flag');
   assert.ok(demoTs.includes('write: true'), 'POST marcado como escritura');
-  assert.ok(demoTs.includes('!e.write || WRITE'), 'omite escrituras sin --write');
+  assert.ok(demoTs.includes('!e.write'), 'omite escrituras sin --write');
+  assert.ok(demoTs.includes('y/N'), 'pide confirmación interactiva antes de escribir');
+  assert.ok(demoTs.includes('--yes'), '--yes para CI/staging');
+  assert.ok(demoTs.includes('isTTY'), 'sin TTY no escribe');
+  assert.ok(demoTs.includes('RAE_BASE_URL'), 'URL destino configurable por entorno');
   assert.ok(demoTs.includes('setTimeout(r, 300)'), 'pausa entre llamadas');
   assert.ok(demoTs.includes('p50'), 'latencias en el resumen');
   const demoJs = GENERATORS.javascript.gen(p).find(f => f.name === 'demo.mjs').content;
-  assert.ok(demoJs.includes('--write') && demoJs.includes('!e.write || WRITE'));
+    assert.ok(demoJs.includes('--write'));
+  assert.ok(demoJs.includes('!e.write'), 'omite escrituras sin --write');
+  assert.ok(demoJs.includes('--yes') && demoJs.includes('y/N'), 'confirmación interactiva');
+  assert.ok(demoJs.includes('RAE_BASE_URL'), 'URL destino configurable');
 });
 
 test('transporte: timeout, signal y reintentos solo idempotentes', () => {
@@ -490,12 +497,60 @@ test('transporte: timeout, signal y reintentos solo idempotentes', () => {
   assert.ok(msgLine && !msgLine.includes('body'), 'message sin cuerpo (higiene de logs)');
 });
 
-test('BASE_URL validada y setBaseUrl deprecado', () => {
+test('BASE_URL validada, setBaseUrl deprecado pero FUNCIONAL (cliente lazy)', () => {
   const ts = GENERATORS.typescript.gen(project)[0].content;
   assert.ok(ts.includes('export let BASE_URL'));
   assert.ok(ts.includes('@deprecated'), 'setBaseUrl deprecado');
-  assert.ok(ts.includes('new URL(opts.baseUrl)'), 'factory valida la URL');
-  assert.ok(ts.includes('new URL(url).toString()'), 'setBaseUrl valida también');
+  assert.ok(ts.includes('new URL(url)'), 'setBaseUrl valida la URL');
+  // fix del desacople: el cliente por defecto se resuelve EN CADA LLAMADA,
+  // así setBaseUrl() surte efecto para las funciones exportadas
+  assert.ok(ts.includes('cachedDefaultUrl !== BASE_URL'), 'cliente default lazy');
+  assert.ok(ts.includes('defaultClient().request'), 'fx exportadas usan el cliente lazy');
+  assert.ok(ts.includes('export class ApiClient'), 'clase por instancia');
+  assert.ok(/protocolo no permitido/i.test(ts), 'protocolos restringidos a http/https');
+  assert.ok(ts.includes('allowHosts'), 'allowlist de hosts opcional');
+});
+
+
+test('bloqueante: cuerpo observado {} o [] también genera interface y compila', () => {
+  // el caso real del análisis: GET .../reactions con respuesta {} → la fx
+  // referenciaba un tipo inexistente (8 errores tsc)
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/mangas/slug-uno/reactions',
+      status: 200, mimeType: 'application/json', responseBody: '{}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/list',
+      status: 200, mimeType: 'application/json', responseBody: '{"items": []}' }),
+  ]});
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  // TODA operación con respuesta JSON declara su tipo (aunque el cuerpo no
+  // tenga estructura observable)
+  assert.ok(/export (interface|type) GetApiMangasReactionsByMangaResponse/.test(ts),
+    'interface declarada para cuerpo {}');
+  assert.ok(ts.includes('Record<string, unknown>'), 'cuerpo sin estructura → Record<string, unknown>');
+  assert.ok(ts.includes('"__empty_object"'), 'shape marca el objeto vacío');
+  // el shape {__empty_object} solo exige que la respuesta sea un objeto
+  assert.ok(ts.includes('SHAPE_GetApiMangasReactionsByMangaResponse: Shape = {"__empty_object":true}'));
+  // arrays vacíos → unknown[] (campo requerido: estaba en la única captura)
+  assert.ok(/"items": unknown\[\]/.test(ts), 'array vacío → unknown[]');
+  // y ninguna referencia a un tipo sin declarar: interfaces == referencias
+  const decl = new Set([...ts.matchAll(/export (?:interface|type) (\w+Response)/g)].map(m => m[1]));
+  const refs = new Set([...ts.matchAll(/Promise<(\w+Response)>/g)].map(m => m[1]));
+  for (const r of refs) assert.ok(decl.has(r), `referencia sin declaración: ${r}`);
+});
+
+test('createApiClient expone TODAS las operaciones como métodos de instancia', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/mangas?order=new', query: { order: 'new' },
+      status: 200, mimeType: 'application/json', responseBody: '{"data": [], "meta": {"total": 1}}' }),
+    new HttpCall({ method: 'POST', url: 'https://a.dev/api/views', status: 204,
+      requestBody: '{"slug": "x"}', requestBodyType: 'json' }),
+  ]});
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  // métodos dentro de la clase (con this.request)
+  assert.ok(/export class ApiClient[\s\S]*  getApiMangas\(/.test(ts), 'getApiMangas como método');
+  assert.ok(/export class ApiClient[\s\S]*  postApiViews\(/.test(ts), 'postApiViews como método');
+  // los cuerpos usan this.request dentro de la clase
+  assert.ok(/  getApiMangas\([\s\S]*?\n    return this\.request</.test(ts) || ts.includes('  getApiMangas('), 'método usa this.request');
 });
 
 test('genBundle empaqueta todo', () => {

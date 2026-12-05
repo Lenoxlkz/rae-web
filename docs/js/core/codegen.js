@@ -511,31 +511,52 @@ export function genJavaScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
-  // ---- factory ----
-  L.push('/** Cliente configurable por instancia. */');
-  L.push('export function createApiClient(opts) {');
-  L.push('  const baseUrl = new URL(opts.baseUrl); // valida el formato');
-  L.push('  const timeoutMs = opts.timeoutMs ?? 10000;');
-  L.push('  const retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
-  L.push('  const doFetch = opts.fetchImpl ?? fetch;');
-  L.push('  const base = baseUrl.origin + baseUrl.pathname.replace(/\\/$/, "");');
-  L.push('  const RETRYABLE = new Set([429, 502, 503, 504]);');
-  L.push('  const MAX_ERROR_BODY = 2048;');
-  L.push('  async function request(method, path, shape, init = {}) {');
-  L.push('    const url = new URL(path, base + "/");');
+  // ---- clase por instancia: transporte + TODAS las operaciones ----
+  L.push('/**');
+  L.push(' * Cliente configurable por instancia: transporte endurecido y todas');
+  L.push(' * las operaciones de la API como métodos (api.getApiMangas(...)).');
+  L.push(' */');
+  L.push('export class ApiClient {');
+  L.push('  constructor(opts) {');
+  L.push('    const url = new URL(opts.baseUrl); // valida el formato');
+  L.push('    if (url.protocol !== "http:" && url.protocol !== "https:") {');
+  L.push('      throw new Error(`Protocolo no permitido: ${url.protocol} (solo http/https)`);');
+  L.push('    }');
+  L.push('    if (opts.allowHosts && !opts.allowHosts.includes(url.hostname)) {');
+  L.push('      throw new Error(`Host no autorizado: ${url.hostname} (allowHosts: ${opts.allowHosts.join(", ")})`);');
+  L.push('    }');
+  L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
+  L.push('    this.timeoutMs = opts.timeoutMs ?? 10000;');
+  L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
+  L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
+  L.push('  }');
+  L.push('');
+  L.push('  async request(method, path, shape, init = {}) {');
+  L.push('    const RETRYABLE = new Set([429, 502, 503, 504]);');
+  L.push('    const MAX_ERROR_BODY = 2048;');
+  L.push('    const url = new URL(path, this.baseUrl + "/");');
   L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) url.searchParams.set(k, v);');
   L.push('    const idempotent = method === "GET" || method === "HEAD";');
-  L.push('    const maxAttempts = idempotent ? retries + 1 : 1;');
+  L.push('    const maxAttempts = idempotent ? this.retries + 1 : 1;');
   L.push('    let lastError;');
   L.push('    for (let attempt = 1; attempt <= maxAttempts; attempt++) {');
   L.push('      const userSignal = init.signal;');
-  L.push('      const timeoutCtrl = timeoutMs > 0 ? new AbortController() : null;');
-  L.push('      const timer = timeoutMs > 0 ? setTimeout(() => timeoutCtrl.abort(), timeoutMs) : null;');
+  L.push('      const timeoutCtrl = this.timeoutMs > 0 ? new AbortController() : null;');
+  L.push('      const timer = this.timeoutMs > 0 ? setTimeout(() => timeoutCtrl.abort(), this.timeoutMs) : null;');
   L.push('      const onUserAbort = () => timeoutCtrl?.abort();');
   L.push('      userSignal?.addEventListener("abort", onUserAbort, { once: true });');
+  L.push('      // el temporizador cubre TAMBIÉN la lectura del cuerpo (resp.text())');
+  L.push('      const guard = async (run) => {');
+  L.push('        try { return await run(); }');
+  L.push('        catch (err) {');
+  L.push('          if (userSignal?.aborted) throw err;');
+  L.push('          if (timeoutCtrl?.signal.aborted) throw new ApiTimeoutError(path, this.timeoutMs);');
+  L.push('          throw err;');
+  L.push('        }');
+  L.push('      };');
   L.push('      let resp;');
   L.push('      try {');
-  L.push('        resp = await doFetch(url, {');
+  L.push('        resp = await this.doFetch(url, {');
   L.push('          ...init,');
   L.push('          method,');
   L.push('          signal: timeoutCtrl ? timeoutCtrl.signal : userSignal,');
@@ -548,8 +569,8 @@ export function genJavaScript(project) {
   L.push('        if (timer) clearTimeout(timer);');
   L.push('        if (userSignal?.aborted) throw err;');
   L.push('        if (timeoutCtrl?.signal.aborted) {');
-  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, timeoutMs); continue; }');
-  L.push('          throw new ApiTimeoutError(path, timeoutMs);');
+  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, this.timeoutMs); continue; }');
+  L.push('          throw new ApiTimeoutError(path, this.timeoutMs);');
   L.push('        }');
   L.push('        if (idempotent && attempt < maxAttempts) { lastError = err; continue; }');
   L.push('        throw err;');
@@ -562,7 +583,7 @@ export function genJavaScript(project) {
   L.push('      if (!resp.ok) {');
   L.push('        const requestId = resp.headers.get("x-request-id") ?? resp.headers.get("request-id");');
   L.push('        let detail = "";');
-  L.push('        try { detail = (await resp.text()).slice(0, MAX_ERROR_BODY); } catch {}');
+  L.push('        try { detail = (await guard(() => resp.text())).slice(0, MAX_ERROR_BODY); } catch {}');
   L.push('        const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
   L.push('        if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
   L.push('          const ra = Number(resp.headers.get("retry-after")) * 1000;');
@@ -574,7 +595,7 @@ export function genJavaScript(project) {
   L.push('        throw err;');
   L.push('      }');
   L.push('      // cuerpo vacío: texto primero, sin fiarse de content-length');
-  L.push('      const text = await resp.text();');
+  L.push('      const text = await guard(() => resp.text());');
   L.push('      if (!text) return null;');
   L.push('      const ct = (resp.headers.get("content-type") ?? "").toLowerCase();');
   L.push('      const isJson = ct.includes("json") || ct.includes("+json");');
@@ -594,21 +615,85 @@ export function genJavaScript(project) {
   L.push('    }');
   L.push('    throw lastError;');
   L.push('  }');
-  L.push('  return { baseUrl: base, request };');
+  // ---- métodos de operación dentro de la clase (this.request) ----
+  for (const m of opMeta) {
+    const c = m.group[0];
+    const pp = m.pp;
+    const qk = [...new Set(m.group.flatMap(g => Object.keys(g.query || {})))];
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
+    const am = argMapper(allKeys);
+    const ca = k => camel(am.get(k));
+    const defaults = allKeys.map(k => {
+      const isBodyKey = flatBody && k in flatBody;
+      const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
+      return `${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`;
+    });
+    if (!flatBody && bodyJson !== null) defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
+    defaults.push('signal');
+    const pathExpr = pp.length
+      ? '`' + urlPath(c).split('/').map((seg, i) => {
+          const prm = pp.find(p => p.idx === i);
+          return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
+        }).join('/') + '`'
+      : JSON.stringify(urlPath(c));
+    const variants = m.group.length > 1 ? `, consolida ${m.group.length} llamadas` : '';
+    L.push(`  // ${m.key}${variants} — estado observado ${c.status ?? '?'}`);
+    L.push(`  async ${m.fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
+    L.push(`    return this.request(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shape ? 'SHAPE_' + pascal(m.fn) : 'null'}, {`);
+    if (qk.length) {
+      L.push(`      query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
+    }
+    const hs = headersWithBodyType(c);
+    if (Object.keys(hs).length) {
+      L.push('      headers: {');
+      for (const [k, v] of Object.entries(hs)) L.push(`        ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
+      L.push('      },');
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      L.push(`      body: JSON.stringify({ ${bk.map(k => `${JSON.stringify(k)}: ${ca(k)}`).join(', ')} }),`);
+    } else if (bodyJson !== null) {
+      L.push('      body: JSON.stringify(payload),');
+    } else if (c.requestBody) {
+      L.push(`      body: ${JSON.stringify(c.requestBody)},`);
+    }
+    L.push('      signal,');
+    L.push('    });');
+    L.push('  }');
+    L.push('');
+  }
   L.push('}');
   L.push('');
-  // ---- compat global ----
+  L.push('/** Crea un cliente con configuración propia y TODAS las operaciones como métodos. */');
+  L.push('export function createApiClient(opts) {');
+  L.push('  return new ApiClient(opts);');
+  L.push('}');
+  L.push('');
+  // ---- compat global: cliente por defecto resuelto EN CADA LLAMADA ----
   L.push(`export let BASE_URL = ${JSON.stringify(host || 'https://example.com')};`);
   L.push('');
-  L.push('/** @deprecated Usa createApiClient({ baseUrl }) por instancia. */');
+  L.push('/** @deprecated Configuración global: el cliente default se re-crea si BASE_URL cambia (setBaseUrl funciona). */');
   L.push('export function setBaseUrl(url) {');
-  L.push('  BASE_URL = new URL(url).toString().replace(/\\/$/, "");');
+  L.push('  const u = new URL(url);');
+  L.push('  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`Protocolo no permitido: ${u.protocol}`);');
+  L.push('  BASE_URL = u.toString().replace(/\\/$/, "");');
   L.push('}');
   if (withCookies) {
     L.push(`const COOKIE = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
   }
   L.push('');
-  L.push('const defaultClient = createApiClient({ baseUrl: BASE_URL });');
+  L.push('// Cliente por defecto resuelto EN CADA LLAMADA: setBaseUrl() surte efecto');
+  L.push('let cachedDefault = null;');
+  L.push('let cachedDefaultUrl = null;');
+  L.push('function defaultClient() {');
+  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL) {');
+  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL });');
+  L.push('    cachedDefaultUrl = BASE_URL;');
+  L.push('  }');
+  L.push('  return cachedDefault;');
+  L.push('}');
   L.push('');
   // ---- shapes ----
   for (const m of opMeta) {
@@ -643,7 +728,7 @@ export function genJavaScript(project) {
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
         }).join('/') + '`'
       : JSON.stringify(urlPath(c));
-    L.push(`  return defaultClient.request(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shape ? 'SHAPE_' + pascal(m.fn) : 'null'}, {`);
+    L.push(`  return defaultClient().request(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shape ? 'SHAPE_' + pascal(m.fn) : 'null'}, {`);
     if (qk.length) {
       L.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
     }
@@ -678,9 +763,12 @@ function genJsDemo(opMeta) {
   L.push('// Smoke test del cliente generado.');
   L.push('// Por defecto SOLO LECTURA (sin POST/PUT/DELETE). Usa --write para incluir escrituras.');
   L.push('import process from "node:process";');
-  L.push(`import { ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
+  L.push(`import { setBaseUrl, ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
+  L.push('const YES = process.argv.includes("--yes");');
+  L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
+  L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
   L.push('');
   L.push('async function main() {');
   L.push('  const endpoints = [');
@@ -701,9 +789,30 @@ function genJsDemo(opMeta) {
     L.push(`  { label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
   }
   L.push('  ];');
-  L.push('  const plan = endpoints.filter((e) => !e.write || WRITE);');
-  L.push('  if (!WRITE && endpoints.some((e) => e.write)) {');
-  L.push('    console.log(`Modo solo-lectura: ${endpoints.filter((e) => e.write).length} escrituras omitidas (--write para incluirlas)`);');
+  L.push('  const writes = endpoints.filter((e) => e.write);');
+  L.push('  let plan = endpoints.filter((e) => !e.write);');
+  L.push('  if (!WRITE && writes.length > 0) {');
+  L.push('    console.log(`Modo solo-lectura: ${writes.length} escrituras omitidas (--write para incluirlas)`);');
+  L.push('  }');
+  L.push('  if (WRITE && writes.length > 0) {');
+  L.push('    console.log("\\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra:");');
+  L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
+  L.push('    if (!YES) {');
+  L.push('      if (!process.stdin.isTTY) {');
+  L.push('        console.log("\\nSin TTY interactiva: usa --yes para confirmar escrituras (solo en staging/CI).");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
+  L.push('      const answer = await new Promise((resolve) => {');
+  L.push('        process.stdin.setEncoding("utf8");');
+  L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
+  L.push('      });');
+  L.push('      if (answer !== "y" && answer !== "yes") {');
+  L.push('        console.log("Cancelado: no se ejecutó ninguna escritura.");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('    }');
+  L.push('    plan = [...plan, ...writes];');
   L.push('  }');
   L.push('  let ok = 0;');
   L.push('  let fail = 0;');
@@ -941,6 +1050,81 @@ function typeFromShape(sh, depth = 0) {
 }
 
 
+/* Utilidades de validación de esquemas para los generadores TS/JS. */
+
+/** Marca una posición de esquema donde se observó un objeto sin claves. */
+const EMPTY_OBJECT = '__empty_object';
+
+/**
+ * Como shapeOf pero devuelve {__empty_object} para objetos observados sin
+ * claves usables y {__array: null} para arrays vacíos: así NUNCA devuelve
+ * null para un valor que existe, y toda operación con respuesta JSON tiene
+ * interfaz declarada (fix del bloqueante: 8 errores tsc con cuerpos {}).
+ */
+function shapeOfStrict(v, depth = 0) {
+  if (v === null) return null;
+  if (typeof v === 'string') return 'string';
+  if (typeof v === 'number') return 'number';
+  if (typeof v === 'boolean') return 'boolean';
+  if (Array.isArray(v)) {
+    if (depth > 6) return { __array: null };
+    const inner = v.length ? shapeOfStrict(v[0], depth + 1) : null;
+    return { __array: inner };
+  }
+  if (typeof v === 'object') {
+    if (depth > 6) return { [EMPTY_OBJECT]: true };
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      const sh = shapeOfStrict(val, depth + 1);
+      out[k] = sh; // null (campo null observado) se conserva como clave
+    }
+    return Object.keys(out).length ? out : { [EMPTY_OBJECT]: true };
+  }
+  return null;
+}
+
+/**
+ * Como mergeShapes pero sin degradar a null: los objetos vacíos y arrays
+ * vacíos participan en el merge como {__empty_object} / {__array: null}.
+ */
+function mergeShapesStrict(shapes) {
+  const norm = shapes.map(sh => (sh && typeof sh === 'object' && !Array.isArray(sh) && EMPTY_OBJECT in sh) ? {} : sh);
+  const merged = mergeShapes(norm);
+  if (merged !== null && Object.keys(merged).length > 0) return merged;
+  // sin claves usables ({} o null): si hubo observación, la forma mínima es
+  // "objeto" (la operación SÍ tiene respuesta JSON → interface garantizada)
+  const anyObj = shapes.some(sh => sh !== null && sh !== undefined);
+  return anyObj ? { [EMPTY_OBJECT]: true } : null;
+}
+
+/**
+ * Tipo TS para un shape de shapeOfStrict/mergeShapesStrict. Los objetos
+ * vacíos se tipan como Record<string, unknown> (se observó un objeto, pero
+ * sin estructura conocida) y los arrays sin elementos como unknown[].
+ */
+function typeFromShapeV2(sh, depth = 0) {
+  if (sh === null || sh === undefined) return 'unknown';
+  if (typeof sh === 'string') return sh;
+  if (Array.isArray(sh)) return sh.map(x => typeFromShapeV2(x, depth + 1)).join(' | ');
+  if (EMPTY_OBJECT in sh) return 'Record<string, unknown>';
+  if ('__array' in sh) {
+    const inner = typeFromShapeV2(sh.__array, depth + 1);
+    return inner === 'unknown' ? 'unknown[]' : `${inner}[]`;
+  }
+  if ('__opt' in sh) {
+    let base = typeFromShapeV2(sh.__opt, depth + 1);
+    if (sh.__nullable) base += ' | null';
+    return base;
+  }
+  if (depth > 6) return 'unknown';
+  const entries = Object.entries(sh).map(([k, v]) => {
+    const opt = v && typeof v === 'object' && !Array.isArray(v) && ('__opt' in v || '__nullable' in v);
+    const t = typeFromShapeV2(v, depth + 1);
+    return `${JSON.stringify(k)}${opt ? '?' : ''}: ${t}`;
+  });
+  return entries.length ? `{\n    ${entries.join(';\n    ')};\n  }` : 'Record<string, unknown>';
+}
+
 export function genTypeScript(project) {
   const calls = project.selectedCalls;
   const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
@@ -949,13 +1133,9 @@ export function genTypeScript(project) {
   const ops = operations(calls);
   const hasJsonResp = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
 
-  // por operación: nombre de función desde la PLANTILLA (no del slug de la
-  // primera variante), shape mergeado, tipo de retorno
   const ctx = fixedSegments(calls);
   const opMeta = ops.map(({ key, group }) => {
     const first = group[0];
-    // nombre desde la plantilla: GET /api/mangas/{mangas}/read-chapters
-    //   → get_api_mangas_read_chapters; con marcador: …_by_{param}
     const [method, tpl] = key.split(' ');
     const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
@@ -964,13 +1144,14 @@ export function genTypeScript(project) {
     const fn = camel(safeName(withMarker || fnName(first)));
     const pp = pathParams(first).filter(p => !ctx.fixedTails.has(p.value));
     const wantsJson = group.some(hasJsonResp);
+    // shape STRICT: toda operación con respuesta JSON tiene esquema e interfaz
+    // (fix del bloqueante: cuerpos {} o [] ya no producen tipos inexistentes)
     const shape = wantsJson
-      ? mergeShapes(group.filter(hasJsonResp).map(c => shapeOf(tryParseJson(c.responseBody) ?? {})))
+      ? mergeShapesStrict(group.filter(hasJsonResp).map(c => shapeOfStrict(tryParseJson(c.responseBody) ?? {})))
       : null;
     const retType = wantsJson ? pascal(fn) + 'Response' : (group.some(isNoBodyStatus) ? 'null' : 'string');
     return { key, group, fn, pp, shape, wantsJson, retType };
   });
-  // nombres únicos entre operaciones
   const used = new Set();
   for (const m of opMeta) {
     let n = m.fn, i = 2;
@@ -978,7 +1159,64 @@ export function genTypeScript(project) {
     used.add(n);
     m.fn = n;
     m.typeName = pascal(n) + 'Response';
+    m.shapeConst = m.shape ? 'SHAPE_' + m.typeName : null;
   }
+
+  // los cuerpos de cada operación se generan UNA vez y se usan tanto en los
+  // métodos de ApiClient (this.request) como en las funciones exportadas
+  // (defaultClient().request): imposible que diverjan.
+  const opBodies = opMeta.map(m => {
+    const c = m.group[0];
+    const pp = m.pp;
+    const qk = [...new Set(m.group.flatMap(g => Object.keys(g.query || {})))];
+    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
+    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
+    const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
+    const am = argMapper(allKeys);
+    const ca = k => camel(am.get(k));
+    const defaults = [];
+    const annots = [];
+    for (const k of allKeys) {
+      const isBodyKey = flatBody && k in flatBody;
+      const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
+      defaults.push(`${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`);
+      annots.push(`${ca(k)}?: ${isBodyKey ? (raw === null ? 'null' : typeof raw) : 'string'}`);
+    }
+    if (!flatBody && bodyJson !== null) {
+      defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
+      annots.push('payload?: Record<string, unknown>');
+    }
+    defaults.push('signal');
+    annots.push('signal?: AbortSignal');
+    const pathExpr = pp.length
+      ? '`' + urlPath(c).split('/').map((seg, i) => {
+          const prm = pp.find(p => p.idx === i);
+          return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
+        }).join('/') + '`'
+      : JSON.stringify(urlPath(c));
+    const retTs = m.retType === 'null' ? 'null' : m.typeName;
+    const lines = [];
+    lines.push(`  return this.request<${retTs}>(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shapeConst || 'null'}, {`);
+    if (qk.length) lines.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
+    const hs = headersWithBodyType(c);
+    if (Object.keys(hs).length) {
+      lines.push('    headers: {');
+      for (const [k, v] of Object.entries(hs)) lines.push(`      ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
+      lines.push('    } satisfies Record<string, string>,');
+    }
+    if (flatBody) {
+      const bk = Object.keys(flatBody);
+      lines.push(`    body: JSON.stringify({ ${bk.map(k => `${JSON.stringify(k)}: ${ca(k)}`).join(', ')} }),`);
+    } else if (bodyJson !== null) {
+      lines.push('    body: JSON.stringify(payload),');
+    } else if (c.requestBody) {
+      lines.push(`    body: ${JSON.stringify(c.requestBody)},`);
+    }
+    lines.push('    signal,');
+    lines.push('  });');
+    const sig = defaults.length ? `{ ${defaults.join(', ')} }: { ${annots.join('; ')} } = {}` : '';
+    return { m, c, retTs, sig, lines };
+  });
 
   const L = [];
   L.push('/**');
@@ -992,19 +1230,31 @@ export function genTypeScript(project) {
   L.push(' * ApiError (HTTP), ApiTimeoutError, ApiParseError, ApiValidationError.');
   L.push(' * Cada respuesta JSON se valida en runtime contra la forma observada');
   L.push(' * (los campos que no estaban en todas las capturas son opcionales).');
+  L.push(' *');
+  L.push(' * Uso recomendado (una instancia por app/tenant):');
+  L.push(' *   const api = createApiClient({ baseUrl: "https://…" });');
+  L.push(' *   const list = await api.getApiMangas({ order: "new" });');
+  L.push(' * Las funciones exportadas (getApiMangas…) usan el cliente global');
+  L.push(' * configurable con setBaseUrl(), mantenido por compatibilidad.');
   L.push(' */');
   L.push('');
-  // ---- configuración: factory por instancia + compat global ----
+  if (withCookies) {
+    L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
+    L.push('');
+  }
+  // ---- opciones ----
   L.push('/** Configuración del cliente (una instancia por app/tenant). */');
   L.push('export interface ApiClientOptions {');
-  L.push('  /** URL base absoluta (https://…). Se valida con new URL(). */');
+  L.push('  /** URL base absoluta (http/https). Se valida al crear la instancia. */');
   L.push('  baseUrl: string;');
-  L.push('  /** Timeout por petición en ms (por defecto 10000). 0 lo desactiva. */');
+  L.push('  /** Timeout por petición en ms, incluida la LECTURA del cuerpo (def. 10000). 0 lo desactiva. */');
   L.push('  timeoutMs?: number;');
   L.push('  /** Reintentos máximos para GET/HEAD ante 429/502/503/504 (0–3, def. 1). */');
   L.push('  retries?: number;');
   L.push('  /** fetch inyectable (tests, proxies, undici). */');
   L.push('  fetchImpl?: typeof fetch;');
+  L.push('  /** Si se define, solo se aceptan estos hosts en baseUrl (allowlist). */');
+  L.push('  allowHosts?: string[];');
   L.push('}');
   L.push('');
   // ---- errores ----
@@ -1023,7 +1273,7 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
-  L.push('/** La petición superó el timeout configurado. */');
+  L.push('/** La petición (o la lectura de su cuerpo) superó el timeout configurado. */');
   L.push('export class ApiTimeoutError extends Error {');
   L.push('  constructor(public readonly path: string, public readonly timeoutMs: number) {');
   L.push('    super(`Timeout de ${timeoutMs} ms en ${path}`);');
@@ -1050,10 +1300,11 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
-  // ---- shapes: esquema runtime con opcionales ----
-  L.push('/** Esquema de forma: {__array} = array, {__opt} = campo opcional/nullable. */');
+  // ---- esquemas ----
+  L.push('/** Esquema de forma: {__array} = array, {__opt} = opcional, {__empty_object} = objeto sin claves observadas. */');
   L.push('type Shape = null | "string" | "number" | "boolean" | string[]');
-  L.push('  | { __array: Shape } | { __opt: Shape; __nullable?: boolean } | { [k: string]: Shape };');
+  L.push('  | { __array: Shape } | { __opt: Shape; __nullable?: boolean }');
+  L.push('  | { __empty_object: true } | { [k: string]: Shape };');
   L.push('');
   L.push('/**');
   L.push(' * Valida la respuesta contra la forma observada mergeada. Tolerante por');
@@ -1087,6 +1338,13 @@ export function genTypeScript(project) {
   L.push('    value.forEach((item, i) => validate(item, shape.__array, `${path}[${i}]`, issues));');
   L.push('    return;');
   L.push('  }');
+  L.push('  if ("__empty_object" in shape) {');
+  L.push('    // cuerpo observado sin claves usables: solo se exige objeto');
+  L.push('    if (typeof value !== "object" || value === null || Array.isArray(value)) {');
+  L.push('      issues.push(`${path}: esperaba objeto, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    }');
+  L.push('    return;');
+  L.push('  }');
   L.push('  if (typeof value !== "object" || value === null || Array.isArray(value)) {');
   L.push('    issues.push(`${path}: esperaba objeto, llegó ${value === null ? "null" : typeof value}`);');
   L.push('    return;');
@@ -1103,50 +1361,69 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('}');
   L.push('');
-  // ---- transporte: factory por instancia ----
-  L.push('/** Cliente configurado por instancia: baseUrl, timeout, reintentos, fetch. */');
-  L.push('export interface ApiClient {');
-  L.push('  readonly baseUrl: string;');
-  L.push('  /** Transporte central: timeout, reintentos idempotentes, errores tipados. */');
-  L.push('  request<T>(method: string, path: string, shape: Shape, init?: RequestInit & { query?: Record<string, string> }): Promise<T>;');
-  L.push('}');
-  L.push('');
-  L.push('const RETRYABLE = new Set([429, 502, 503, 504]);');
-  L.push('const MAX_ERROR_BODY = 2048;');
-  L.push('');
+  // ---- clase por instancia: transporte + operaciones tipadas ----
   L.push('/**');
-  L.push(' * Crea un cliente con configuración propia (evita el global mutable en');
-  L.push(' * apps con varios tenants o en tests concurrentes).');
+  L.push(' * Cliente configurado por instancia: transporte endurecido (timeout');
+  L.push(' * que cubre también la lectura del cuerpo, reintentos idempotentes,');
+  L.push(' * errores tipados) y TODAS las operaciones de la API como métodos.');
   L.push(' */');
-  L.push('export function createApiClient(opts: ApiClientOptions): ApiClient {');
-  L.push('  const baseUrl = new URL(opts.baseUrl); // valida el formato; exige http(s)');
-  L.push('  const timeoutMs = opts.timeoutMs ?? 10_000;');
-  L.push('  const retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
-  L.push('  const doFetch = opts.fetchImpl ?? fetch;');
-  L.push('  const base = baseUrl.origin + baseUrl.pathname.replace(/\\/$/, "");');
+  L.push('export class ApiClient {');
+  L.push('  readonly baseUrl: string;');
+  L.push('  private readonly timeoutMs: number;');
+  L.push('  private readonly retries: number;');
+  L.push('  private readonly doFetch: typeof fetch;');
   L.push('');
-  L.push('  async function request<T>(');
+  L.push('  constructor(opts: ApiClientOptions) {');
+  L.push('    const url = new URL(opts.baseUrl); // valida el formato');
+  L.push('    if (url.protocol !== "http:" && url.protocol !== "https:") {');
+  L.push('      throw new Error(`Protocolo no permitido: ${url.protocol} (solo http/https)`);');
+  L.push('    }');
+  L.push('    if (opts.allowHosts && !opts.allowHosts.includes(url.hostname)) {');
+  L.push('      throw new Error(`Host no autorizado: ${url.hostname} (allowHosts: ${opts.allowHosts.join(", ")})`);');
+  L.push('    }');
+  L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
+  L.push('    this.timeoutMs = opts.timeoutMs ?? 10_000;');
+  L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
+  L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
+  L.push('  }');
+  L.push('');
+  L.push('  /** Transporte central: timeout (incluida la lectura del cuerpo), reintentos idempotentes, errores tipados. */');
+  L.push('  async request<T>(');
   L.push('    method: string,');
   L.push('    path: string,');
   L.push('    shape: Shape,');
   L.push('    init: RequestInit & { query?: Record<string, string> } = {},');
   L.push('  ): Promise<T> {');
-  L.push('    const url = new URL(path, base + "/");');
+  L.push('    const url = new URL(path, this.baseUrl + "/");');
   L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) url.searchParams.set(k, v);');
   L.push('    const idempotent = method === "GET" || method === "HEAD";');
-  L.push('    const maxAttempts = idempotent ? retries + 1 : 1;');
+  L.push('    const maxAttempts = idempotent ? this.retries + 1 : 1;');
+  L.push('    const RETRYABLE = new Set([429, 502, 503, 504]);');
+  L.push('    const MAX_ERROR_BODY = 2048;');
   L.push('    let lastError: unknown;');
   L.push('    for (let attempt = 1; attempt <= maxAttempts; attempt++) {');
-  L.push('      const userSignal = init.signal;');
-  L.push('      const timeoutCtrl = timeoutMs > 0 ? new AbortController() : null;');
-  L.push('      const timer = timeoutMs > 0');
-  L.push('        ? setTimeout(() => timeoutCtrl!.abort(), timeoutMs)');
+  L.push('      const userSignal = init.signal as AbortSignal | undefined;');
+  L.push('      const timeoutCtrl = this.timeoutMs > 0 ? new AbortController() : null;');
+  L.push('      const timer = this.timeoutMs > 0');
+  L.push('        ? setTimeout(() => timeoutCtrl!.abort(), this.timeoutMs)');
   L.push('        : null;');
   L.push('      const onUserAbort = () => timeoutCtrl?.abort();');
   L.push('      userSignal?.addEventListener("abort", onUserAbort, { once: true });');
+  L.push('      // NOTA: el temporizador NO se limpia al llegar las cabeceras:');
+  L.push('      // cubre también resp.text()/JSON.parse para que un cuerpo que se');
+  L.push('      // atasca a mitad de envío caiga en ApiTimeoutError igualmente.');
+  L.push('      const guard = async <R>(run: () => Promise<R>): Promise<R> => {');
+  L.push('        try {');
+  L.push('          return await run();');
+  L.push('        } catch (err) {');
+  L.push('          if (userSignal?.aborted) throw err; // cancelación del usuario: no reinterpretar');
+  L.push('          if (timeoutCtrl?.signal.aborted) throw new ApiTimeoutError(path, this.timeoutMs);');
+  L.push('          throw err;');
+  L.push('        }');
+  L.push('      };');
   L.push('      let resp: Response;');
   L.push('      try {');
-  L.push('        resp = await doFetch(url, {');
+  L.push('        resp = await this.doFetch(url, {');
   L.push('          ...init,');
   L.push('          method,');
   L.push('          signal: timeoutCtrl ? timeoutCtrl.signal : userSignal,');
@@ -1156,151 +1433,127 @@ export function genTypeScript(project) {
   L.push('          },');
   L.push('        });');
   L.push('      } catch (err) {');
-  L.push('        // timeout del cliente (abort) vs cancelación del usuario vs red');
   L.push('        if (timer) clearTimeout(timer);');
-  L.push('        if (userSignal?.aborted) throw err; // el usuario canceló: no reintentar');
+  L.push('        userSignal?.removeEventListener("abort", onUserAbort);');
+  L.push('        if (userSignal?.aborted) throw err;');
   L.push('        if (timeoutCtrl?.signal.aborted) {');
-  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, timeoutMs); continue; }');
-  L.push('          throw new ApiTimeoutError(path, timeoutMs);');
+  L.push('          if (idempotent && attempt < maxAttempts) { lastError = new ApiTimeoutError(path, this.timeoutMs); continue; }');
+  L.push('          throw new ApiTimeoutError(path, this.timeoutMs);');
   L.push('        }');
   L.push('        if (idempotent && attempt < maxAttempts) { lastError = err; continue; }');
   L.push('        throw err;');
+  L.push('      }');
+  L.push('      try {');
+  L.push('        // 304 no es "ok" para fetch pero SÍ es respuesta válida sin cuerpo');
+  L.push('        if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null as T;');
+  L.push('        if (!resp.ok) {');
+  L.push('          const requestId = resp.headers.get("x-request-id") ?? resp.headers.get("request-id");');
+  L.push('          let detail = "";');
+  L.push('          try { detail = (await guard(() => resp.text())).slice(0, MAX_ERROR_BODY); } catch { /* ilegible */ }');
+  L.push('          const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
+  L.push('          if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
+  L.push('            const ra = Number(resp.headers.get("retry-after")) * 1000;');
+  L.push('            const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
+  L.push('            await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
+  L.push('            lastError = err;');
+  L.push('            continue;');
+  L.push('          }');
+  L.push('          throw err;');
+  L.push('        }');
+  L.push('        // cuerpo vacío: texto primero, sin fiarse de content-length');
+  L.push('        const text = await guard(() => resp.text());');
+  L.push('        if (!text) return null as T;');
+  L.push('        const ct = (resp.headers.get("content-type") ?? "").toLowerCase();');
+  L.push('        const isJson = ct.includes("json") || ct.includes("+json");');
+  L.push('        if (isJson || shape !== null) {');
+  L.push('          let data: unknown;');
+  L.push('          try {');
+  L.push('            data = JSON.parse(text);');
+  L.push('          } catch (err) {');
+  L.push('            throw new ApiParseError(path, (err as Error).message);');
+  L.push('          }');
+  L.push('          const issues: string[] = [];');
+  L.push('          validate(data, shape, "$", issues);');
+  L.push('          if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
+  L.push('          return data as T; // forma validada contra el esquema mergeado');
+  L.push('        }');
+  L.push('        return text as unknown as T;');
   L.push('      } finally {');
-  L.push('        if (timer) clearTimeout(timer);');
+  L.push('        if (timer) clearTimeout(timer); // tras leer y procesar el cuerpo');
   L.push('        userSignal?.removeEventListener("abort", onUserAbort);');
   L.push('      }');
-  L.push('      // 304 no es "ok" para fetch pero SÍ es respuesta válida sin cuerpo');
-  L.push('      if (resp.status === 304 || resp.status === 204 || resp.status === 205) return null as T;');
-  L.push('      if (!resp.ok) {');
-  L.push('        const requestId = resp.headers.get("x-request-id") ?? resp.headers.get("request-id");');
-  L.push('        let detail = "";');
-  L.push('        try { detail = (await resp.text()).slice(0, MAX_ERROR_BODY); } catch { /* ilegible */ }');
-  L.push('        const err = new ApiError(resp.status, url.pathname + url.search, detail, requestId);');
-  L.push('        // reintentos limitados para idempotentes, respetando Retry-After');
-  L.push('        if (idempotent && RETRYABLE.has(resp.status) && attempt < maxAttempts) {');
-  L.push('          const ra = Number(resp.headers.get("retry-after")) * 1000;');
-  L.push('          const backoff = Math.min(8000, 400 * 2 ** (attempt - 1)) + Math.random() * 250;');
-  L.push('          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra : backoff));');
-  L.push('          lastError = err;');
-  L.push('          continue;');
-  L.push('        }');
-  L.push('        throw err;');
-  L.push('      }');
-  L.push('      // cuerpo vacío (200 sin content-length): texto primero, sin confiar en cabeceras');
-  L.push('      const text = await resp.text();');
-  L.push('      if (!text) return null as T;');
-  L.push('      const ct = (resp.headers.get("content-type") ?? "").toLowerCase();');
-  L.push('      const isJson = ct.includes("json") || ct.includes("+json");');
-  L.push('      if (isJson || shape !== null) {');
-  L.push('        let data: unknown;');
-  L.push('        try {');
-  L.push('          data = JSON.parse(text);');
-  L.push('        } catch (err) {');
-  L.push('          throw new ApiParseError(path, (err as Error).message);');
-  L.push('        }');
-  L.push('        const issues: string[] = [];');
-  L.push('        validate(data, shape, "$", issues);');
-  L.push('        if (issues.length) throw new ApiValidationError(path, issues.slice(0, 5));');
-  L.push('        return data as T; // forma validada contra el esquema mergeado');
-  L.push('      }');
-  L.push('      return text as unknown as T;');
   L.push('    }');
   L.push('    throw lastError;');
   L.push('  }');
   L.push('');
-  L.push('  return { baseUrl: base, request };');
+  // métodos de operación (dentro de la clase)
+  for (const { m, c, retTs, sig, lines } of opBodies) {
+    const variants = m.group.length > 1 ? `, consolidando ${m.group.length} llamadas observadas` : '';
+    L.push(`  /** ${m.key}${variants} — estado observado ${c.status ?? '?'}. */`);
+    L.push(`  ${m.fn}(${sig}): Promise<${retTs}> {`);
+    for (const l of lines) L.push(l);
+    L.push('  }');
+    L.push('');
+  }
   L.push('}');
   L.push('');
-  // ---- compatibilidad global (deprecada) ----
+  // ---- factory ----
+  L.push('/** Crea un cliente con configuración propia y TODAS las operaciones como métodos. */');
+  L.push('export function createApiClient(opts: ApiClientOptions): ApiClient {');
+  L.push('  return new ApiClient(opts);');
+  L.push('}');
+  L.push('');
+  // ---- compat global: cliente por defecto resuelto EN CADA LLAMADA ----
   L.push(`export let BASE_URL: string = ${JSON.stringify(host || 'https://example.com')};`);
   L.push('');
   L.push('/**');
-  L.push(' * @deprecated Configuración global mantenida por compatibilidad. En apps');
-  L.push(' * con varios clientes/tests usa createApiClient({ baseUrl }) por instancia.');
+  L.push(' * @deprecated Configuración global mantenida por compatibilidad: las');
+  L.push(' * funciones exportadas usan un cliente que relee BASE_URL en cada');
+  L.push(' * llamada (setBaseUrl surte efecto inmediato). Para varios clientes,');
+  L.push(' * tests en paralelo o configuración inmutable usa createApiClient().');
   L.push(' */');
   L.push('export function setBaseUrl(url: string): void {');
-  L.push('  BASE_URL = new URL(url).toString().replace(/\\/$/, "");');
+  L.push('  const u = new URL(url);');
+  L.push('  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`Protocolo no permitido: ${u.protocol}`);');
+  L.push('  BASE_URL = u.toString().replace(/\\/$/, "");');
   L.push('}');
-  if (withCookies) {
-    L.push('');
-    L.push(`const COOKIE: string = ${JSON.stringify(Object.entries(withCookies.cookies).map(([k, v]) => `${k}=${v}`).join('; '))};`);
-  }
   L.push('');
-  L.push(`const defaultClient = createApiClient({ baseUrl: BASE_URL });`);
+  L.push('// El cliente por defecto se resuelve EN CADA LLAMADA: setBaseUrl()');
+  L.push('// sigue funcionando para las funciones exportadas (no se congela al importar).');
+  L.push('let cachedDefault: ApiClient | null = null;');
+  L.push('let cachedDefaultUrl: string | null = null;');
+  L.push('function defaultClient(): ApiClient {');
+  L.push('  if (!cachedDefault || cachedDefaultUrl !== BASE_URL) {');
+  L.push('    cachedDefault = createApiClient({ baseUrl: BASE_URL });');
+  L.push('    cachedDefaultUrl = BASE_URL;');
+  L.push('  }');
+  L.push('  return cachedDefault;');
+  L.push('}');
   L.push('');
-  // ---- tipos y shapes por operación (fuente única: el shape) ----
+  // ---- esquemas + interfaces: SIEMPRE que hay respuesta JSON ----
   if (opMeta.some(m => m.shape)) {
     L.push('/* Esquemas runtime (validación) y tipos derivados de ellos. */');
     for (const m of opMeta) {
       if (!m.shape) continue;
-      const constName = 'SHAPE_' + m.typeName;
-      m.shapeConst = constName;
       L.push(`/** Esquema mergeado de ${m.key} (todas las variantes capturadas). */`);
-      L.push(`const ${constName}: Shape = ${JSON.stringify(m.shape)};`);
+      L.push(`const ${m.shapeConst}: Shape = ${JSON.stringify(m.shape)};`);
       L.push('');
       L.push(`/** Respuesta de ${m.key}. Campos opcionales: no aparecían en todas las capturas. */`);
-      L.push(`export interface ${m.typeName} ${typeFromShape(m.shape)};`);
+      const tsTypeStr = typeFromShapeV2(m.shape);
+      if (/^Record<|^unknown/.test(tsTypeStr)) {
+        L.push(`export type ${m.typeName} = ${tsTypeStr};`);
+      } else {
+        L.push(`export interface ${m.typeName} ${tsTypeStr};`);
+      }
       L.push('');
     }
   }
-  // ---- una función por operación ----
-  for (const m of opMeta) {
-    const c = m.group[0]; // primera variante: defaults observados
-    const pp = m.pp;
-    const qk = [...new Set(m.group.flatMap(g => Object.keys(g.query || {})))];
-    const bodyJson = c.requestBody ? tryParseJson(c.requestBody) : null;
-    const flatBody = bodyJson !== null && isFlatJson(bodyJson) ? bodyJson : null;
-    const allKeys = [...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])];
-    const am = argMapper(allKeys);
-    const ca = k => camel(am.get(k));
-    const defaults = [];
-    const annots = [];
-    for (const k of allKeys) {
-      const isBodyKey = flatBody && k in flatBody;
-      const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? '');
-      defaults.push(`${ca(k)} = ${JSON.stringify(isBodyKey ? raw : s(raw))}`);
-      annots.push(`${ca(k)}?: ${isBodyKey ? (raw === null ? 'null' : typeof raw) : 'string'}`);
-    }
-    if (!flatBody && bodyJson !== null) {
-      defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
-      annots.push('payload?: Record<string, unknown>');
-    }
-    // signal y client en las opciones de la función
-    defaults.push('signal');
-    annots.push('signal?: AbortSignal');
-    const variants = m.group.length;
-    const extra = variants > 1
-      ? `, consolidando ${variants} llamadas observadas (unión de parámetros)`
-      : '';
-    L.push(`/** ${m.key}${extra} — estado observado ${c.status ?? '?'}. */`);
-    const sigStr = defaults.length ? `{ ${defaults.join(', ')} }: { ${annots.join('; ')} } = {}` : '';
-    L.push(`export async function ${m.fn}(${sigStr}): Promise<${m.retType === 'null' ? 'null' : m.typeName ?? m.retType}> {`);
-    const pathExpr = pp.length
-      ? '`' + urlPath(c).split('/').map((seg, i) => {
-          const prm = pp.find(p => p.idx === i);
-          return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
-        }).join('/') + '`'
-      : JSON.stringify(urlPath(c));
-    L.push(`  return defaultClient.request<${m.retType === 'null' ? 'null' : m.typeName ?? m.retType}>(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shapeConst || 'null'}, {`);
-    if (qk.length) {
-      L.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: String(${ca(k)})`).join(', ')} },`);
-    }
-    const hs = headersWithBodyType(c);
-    if (Object.keys(hs).length) {
-      L.push('    headers: {');
-      for (const [k, v] of Object.entries(hs)) L.push(`      ${JSON.stringify(k)}: ${JSON.stringify(s(v))},`);
-      L.push('    } satisfies Record<string, string>,');
-    }
-    if (flatBody) {
-      const bk = Object.keys(flatBody);
-      L.push(`    body: JSON.stringify({ ${bk.map(k => `${JSON.stringify(k)}: ${ca(k)}`).join(', ')} }),`);
-    } else if (bodyJson !== null) {
-      L.push('    body: JSON.stringify(payload),');
-    } else if (c.requestBody) {
-      L.push(`    body: ${JSON.stringify(c.requestBody)},`);
-    }
-    L.push('    signal,');
-    L.push('  });');
+  // ---- funciones exportadas (delegan en el cliente por defecto) ----
+  for (const { m, c, retTs, sig, lines } of opBodies) {
+    const variants = m.group.length > 1 ? `, consolidando ${m.group.length} llamadas observadas` : '';
+    L.push(`/** ${m.key}${variants} — estado observado ${c.status ?? '?'}. */`);
+    L.push(`export async function ${m.fn}(${sig}): Promise<${retTs}> {`);
+    for (const l of lines) L.push(l.replace('this.request', 'defaultClient().request'));
     L.push('}');
     L.push('');
   }
@@ -1338,16 +1591,23 @@ export function genTypeScript(project) {
   ];
 }
 
-/** Demo seguro: solo lectura por defecto; --write para incluir los POST. */
+/** Demo seguro: solo lectura por defecto; --write con confirmación explícita. */
 function genTsDemo(opMeta, host) {
   const L = [];
   L.push('/**');
   L.push(' * Smoke test del cliente generado.');
   L.push(' *');
   L.push(' * Por defecto SOLO LECTURA: no ejecuta operaciones de escritura (POST/');
-  L.push(' * PUT/DELETE), para poder lanzarlo contra producción sin efectos.');
-  L.push(' *   npm run demo          → solo GET/HEAD, pausa de 300 ms entre llamadas');
-  L.push(' *   npm run demo:write    → incluye POST (usa staging/pruebas: mutan datos)');
+  L.push(' * PUT/DELETE/PATCH), para poder lanzarlo contra cualquier entorno sin');
+  L.push(' * efectos secundarios.');
+  L.push(' *');
+  L.push(' *   npm run demo            → solo GET/HEAD, pausa de 300 ms entre llamadas');
+  L.push(' *   npm run demo:write      → incluye escrituras, PIDE CONFIRMACIÓN');
+  L.push(' *                            interactiva con el listado y la URL destino;');
+  L.push(' *                            usa staging: los POST usan los valores');
+  L.push(' *                            observados en el tráfico y pueden mutar datos');
+  L.push(' *                            reales o disparar reportes/métricas.');
+  L.push(' *   --yes                   → omite la confirmación (solo CI/staging)');
   L.push(' */');
   const fns = opMeta.map(m => m.fn);
   L.push('import process from "node:process";');
@@ -1356,10 +1616,14 @@ function genTsDemo(opMeta, host) {
   L.push('  ApiParseError,');
   L.push('  ApiTimeoutError,');
   L.push('  ApiValidationError,');
+  L.push('  setBaseUrl,');
   L.push(`  ${fns.join(', ')},`);
   L.push('} from "./api_client.js";');
   L.push('');
-  L.push('const WRITE: boolean = process.argv.includes("--write");');
+  L.push('const WRITE = process.argv.includes("--write");');
+  L.push('const YES = process.argv.includes("--yes");');
+  L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
+  L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
   L.push('');
   L.push('async function main(): Promise<void> {');
   L.push('  const endpoints: Array<{ method: string; label: string; write: boolean; invoke: () => Promise<unknown> }> = [');
@@ -1376,13 +1640,35 @@ function genTsDemo(opMeta, host) {
     for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
     if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
     const call = parts.length ? `${m.fn}({ ${parts.join(', ')} })` : `${m.fn}()`;
-    const write = c.method !== 'GET' && c.method !== 'HEAD';
+    const write = !['GET', 'HEAD'].includes(c.method);
     L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
   }
   L.push('  ];');
-  L.push('  const plan = endpoints.filter((e) => !e.write || WRITE);');
-  L.push('  if (!WRITE && endpoints.some((e) => e.write)) {');
-  L.push('    console.log(`Modo solo-lectura: ${endpoints.filter((e) => e.write).length} operaciones de escritura omitidas (usa --write para incluirlas)`);');
+  L.push('  const writes = endpoints.filter((e) => e.write);');
+  L.push('  let plan = endpoints.filter((e) => !e.write);');
+  L.push('  if (!WRITE && writes.length > 0) {');
+  L.push('    console.log(`Modo solo-lectura: ${writes.length} operación(es) de escritura omitidas (usa --write para incluirlas)`);');
+  L.push('  }');
+  L.push('  if (WRITE && writes.length > 0) {');
+  L.push('    // las escrituras se muestran ANTES de ejecutar: método, ruta y destino');
+  L.push('    console.log("\\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra:");');
+  L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
+  L.push('    if (!YES) {');
+  L.push('      if (!process.stdin.isTTY) {');
+  L.push('        console.log("\\nSin TTY interactiva: usa --yes para confirmar escrituras (solo en staging/CI).");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
+  L.push('      const answer = await new Promise<string>((resolve) => {');
+  L.push('        process.stdin.setEncoding("utf8");');
+  L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
+  L.push('      });');
+  L.push('      if (answer !== "y" && answer !== "yes") {');
+  L.push('        console.log("Cancelado: no se ejecutó ninguna escritura.");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('    }');
+  L.push('    plan = [...plan, ...writes];');
   L.push('  }');
   L.push('  let ok = 0;');
   L.push('  let fail = 0;');
@@ -1419,12 +1705,11 @@ function genTsDemo(opMeta, host) {
   L.push('');
   L.push('main().catch((e) => {');
   L.push('  console.error("Error fatal del demo:", e);');
-  L.push('  throw e;');
+  L.push('  process.exitCode = 1;');
   L.push('});');
   L.push('');
   return L.join('\n');
 }
-
 /* ------------------------------------------------------------------ */
 
 export function genGo(project) {

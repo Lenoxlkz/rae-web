@@ -1,6 +1,6 @@
 # rae-web · La web que convierte webs en APIs
 
-[![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]() [![Pruebas](https://img.shields.io/badge/verificado-106%20checks-brightgreen)]()
+[![Licencia](https://img.shields.io/badge/license-MIT-blue)]() [![Android](https://img.shields.io/badge/Android-first-3DDC84?logo=android&logoColor=white)]() [![Pruebas](https://img.shields.io/badge/verificado-104%20checks-brightgreen)]()
 
 **¿Para qué sirve?** Para que cualquier persona —sin saber programar ni tener una PC— pueda tomar los datos que una web ya usa por dentro y convertirlos en un **programa cliente listo para usar** en Python, JavaScript, TypeScript, Go, Java, C#, PHP, Ruby, C, PowerShell o como documento OpenAPI.
 
@@ -186,14 +186,14 @@ El resumen en 6 líneas (la guía completa con cada clic está en [docs/DEPLOY.m
 
 ## Para programadores: pruebas y API
 
-Todo lo que se afirma arriba está verificado automáticamente (106 checks en verde al cierre, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
+Todo lo que se afirma arriba está verificado automáticamente (104 checks en verde al cierre, más 4 clientes generados ejecutados de verdad contra una API capturada: Python, JavaScript, C compilado con gcc y Java 21):
 
 ```bash
 node --test tests/core.test.mjs              # 30 pruebas del core (parsers, generadores, ZIP)
 cd server && python -m pytest tests/ -q      # 10 pruebas del servidor (API, SSRF, HAR)
 python scripts/e2e_ui.py                     # E2E móvil 375 px (16 checks, saca capturas)
 python scripts/e2e_server.py                 # E2E con Obscura real (12 checks)
-python scripts/e2e_typescript.py            # E2E TypeScript: tsc --strict + timeout/retries reales + demo (21 checks)
+python scripts/e2e_typescript.py            # E2E TypeScript: tsc --strict + bloqueante + lazy BASE_URL + timeout lectura (17 checks)
 ```
 
 API del servidor de captura (documentación interactiva en `/docs` cuando lo tienes corriendo):
@@ -230,4 +230,4 @@ Los avisos de atribución completos están en [NOTICE](NOTICE).
 
 Live app: **https://lenoxlkz.github.io/rae-web/** (UI in Spanish and English). Everything runs in your browser — pasted traffic never leaves your device. On Android, the recommended capture path is the **eruda-plus bookmarklet**: a favorite that opens mobile DevTools on any site (no PC, no installation), so you can export a HAR or copy as cURL straight from your phone with your own session and IP. The optional self-hosted capture server (folder `server/`) adds live capture using Obscura, a Rust headless browser, with automatic Chromium fallback; the step-by-step guide (including a free Render deployment) is in [docs/DEPLOY.md](docs/DEPLOY.md) (in Spanish).
 
-Verified end-to-end: 106 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.
+Verified end-to-end: 104 automated checks green, plus 4 generated clients (Python, JS, C, Java) actually executed against a real captured API.

@@ -14,6 +14,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silenciar logs
         pass
 
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        return self.rfile.read(length).decode("utf-8", "replace") if length else ""
+
     def _send(self, code, body, ctype):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
@@ -61,12 +65,79 @@ fetch('/api/users/42')
             uid = self.path.rsplit("/", 1)[-1].split("?")[0]
             payload = {"id": uid, "name": "Ana Tester", "role": "admin", "active": True}
             self._send(200, json.dumps(payload), "application/json")
-        elif self.path.startswith("/api/mangas"):
-            # listado paginado estilo Laravel: responde a cualquier combinación
-            # de query (order, per_page, lang) para probar la consolidación
+        elif "/reviews" in self.path:
             payload = {
-                "data": [{"id": 1, "title": "One Piece", "cover": "u"}],
-                "meta": {"current_page": 1, "total": 60},
+                "data": [{"id": 1, "user": "u", "text": "bueno", "score": 4}],
+                "meta": {"current_page": 1, "from": 1, "last_page": 1,
+                         "path": "p", "per_page": 10, "to": 1, "total": 1},
+            }
+            self._send(200, json.dumps(payload), "application/json")
+        elif "/list-stats" in self.path:
+            payload = {"score": 4.33, "users": 125,
+                       "lists": {"reading": 50, "completed": 30, "on_hold": 3,
+                                  "dropped": 2, "plan_to_read": 40}}
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/mangas"):
+            # OJO: las subsecciones (/reviews, /list-stats, /read-chapters,
+            # /reactions, /comments) se maneban ANTES que este prefijo.
+            # listado paginado estilo Laravel: responde a cualquier combinación
+            # de query (order, per_page, lang) para probar la consolidación.
+            # Campos completos (slug/type/synopsis/views/...): la validación de
+            # los clientes generados exige los campos requeridos del contrato.
+            payload = {
+                "data": [{
+                    "id": 1, "slug": "one-piece", "lang": "es", "title": "One Piece",
+                    "cover": "u", "type": "manga", "synopsis": "…", "status": "ongoing",
+                    "views": 1, "views_today": 1, "views_week": 1, "views_month": 1,
+                    "total_chapters": 1120, "last_updated": "2024", "adult": False,
+                    "genres": [{"id": 1, "name": "Drama"}],
+                }],
+                "links": {"first": "f", "last": "l", "next": "n"},
+                "meta": {"current_page": 1, "from": 1, "last_page": 5,
+                         "links": [{"label": "&laquo; Anterior", "active": False}],
+                         "path": "https://demo/api/mangas", "per_page": 14, "to": 14, "total": 60},
+            }
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/chapters/latest"):
+            payload = {
+                "data": [{
+                    "id": 1, "slug": "one-piece-cap-1", "title": "Cap 1", "number": 1,
+                    "size": 3.2, "created_at": "2024-01-01", "manga_slug": "one-piece",
+                    "manga_title": "One Piece", "manga_cover": "u",
+                }],
+                "links": {"first": "f"},
+                "meta": {"current_page": 1, "from": 1, "last_page": 3,
+                         "path": "p", "per_page": 14, "to": 14, "total": 37},
+            }
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/ranking"):
+            payload = {
+                "data": [{
+                    "id": 1, "slug": "one-piece", "title": "One Piece", "cover": "u",
+                    "type": "manga", "synopsis": "…", "status": "ongoing",
+                    "views": 1, "views_today": 1, "views_week": 1, "views_month": 1,
+                    "total_chapters": 1120, "last_updated": "2024", "adult": False,
+                    "genres": [{"id": 1, "name": "Drama"}],
+                }],
+                "links": {"first": "f", "last": "l", "next": "n"},
+                "meta": {"current_page": 1, "from": 1, "last_page": 2,
+                         "links": [{"label": "1", "active": True}],
+                         "path": "p", "per_page": 14, "to": 14, "total": 18},
+            }
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/genres"):
+            payload = {"data": [{"id": 1, "name": "Drama", "slug": "drama", "count": 100}]}
+            self._send(200, json.dumps(payload), "application/json")
+        elif self.path.startswith("/api/chapters/"):
+            payload = {
+                "data": [{
+                    "id": 1, "slug": "one-piece-cap-1", "title": "Cap 1", "number": 1,
+                    "size": 3.2, "created_at": "2024-01-01", "manga_slug": "one-piece",
+                    "manga_title": "One Piece", "manga_cover": "u",
+                }],
+                "links": {"first": "f"},
+                "meta": {"current_page": 1, "from": 1, "last_page": 1,
+                         "path": "p", "per_page": 14, "to": 14, "total": 1},
             }
             self._send(200, json.dumps(payload), "application/json")
         elif self.path == "/api/views":
@@ -139,7 +210,15 @@ fetch('/api/users/42')
             self._send(404, json.dumps({"error": "not found"}), "application/json")
 
     def do_POST(self):
-        if self.path == "/api/views":
+        if self.path.endswith("/public"):
+            # POST /api/{servicio}/public (p. ej. chapter-reports): reporte público
+            body = self._read_body()
+            if self.headers.get("Content-Type", "").startswith("application/json"):
+                payload = {"success": True, "message": "reporte registrado"}
+                self._send(200, json.dumps(payload), "application/json")
+            else:
+                self._send(400, json.dumps({"error": "Content-Type must be application/json"}), "application/json")
+        elif self.path == "/api/views":
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length) if length else b""
             try:
