@@ -1,9 +1,9 @@
 // Regenera el proyecto equivalente al ZIP "Sin_nombre (1)" (16 operaciones)
 // y compila con tsc --strict. Los cuerpos de las 4 ops sin SHAPE en el ZIP
 // ({}) aquí se reproducen para validar el fix del bloqueante.
-const { Project, HttpCall } = await import('file:///home/z/my-project/repo/docs/js/core/model.js');
+const { Project, HttpCall } = await import(new URL('../docs/js/core/model.js', import.meta.url).href);
 const WORKDIR = process.argv[2];
-const cg = await import('file:///home/z/my-project/repo/docs/js/core/codegen.js');
+const cg = await import(new URL('../docs/js/core/codegen.js', import.meta.url).href);
 const fs = await import('node:fs');
 
 const base = 'https://visors.lectortmo.online';

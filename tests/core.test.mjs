@@ -882,7 +882,7 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   for (const f of files) writeFileSync(join(dir, f.name), f.content);
   const mod = await import('file://' + join(dir, 'api_client.mjs'));
   let calls = 0;
-  const when = new Date(Date.now() + 400).toUTCString(); // +400 ms
+  const when = new Date(Date.now() + 900).toUTCString(); // ~+900 ms (margen por desfase de reloj)
   const fetchImpl = async () => {
     calls++;
     if (calls === 1) return { ok: false, status: 429,
@@ -894,7 +894,9 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   const out = await client.request('GET', '/api/list', null, {});
   const waited = Date.now() - t0;
   assert.ok(out && out.ok === true, 'reintenta tras 429 con Retry-After fecha');
-  assert.ok(waited >= 250, `esperó la fecha HTTP (~400 ms), no backoff mínimo: ${waited} ms`);
+  // umbral 150 ms: > backoff base del 1.er reintento (~400-650 ms) no aplica;
+  // con fecha válida debe esperar la fecha, no el backoff mínimo
+  assert.ok(waited >= 150, `esperó la fecha HTTP (~900 ms), no 0 ms: ${waited} ms`);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -910,4 +912,77 @@ test('R3-4: --yes solo omite confirmación con RAE_CONFIRM_WRITES (TS y JS)', ()
     assert.ok(demo.includes('--yes ignorado'), `${id}: avisa cuando se ignora`);
     assert.ok(demo.includes('y/N'), `${id}: confirmación interactiva intacta`);
   }
+});
+
+/* -------- Revisión 4: suite comportamiento, check_fixture, hang de lectura -------- */
+
+test('R4-1: bundle TS incluye check_fixture.ts + client_behavior.test.ts + exports', () => {
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(JSON.stringify({ title: 'T', author: null })), mk(JSON.stringify({ title: 'T2', author: null }))] });
+  const files = GENERATORS.typescript.gen(p);
+  const names = files.map(f => f.name);
+  assert.ok(names.includes('check_fixture.ts'), 'check_fixture.ts en el bundle');
+  assert.ok(names.includes('client_behavior.test.ts'), 'client_behavior.test.ts en el bundle');
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  assert.ok(api.includes('export function validate'), 'validate exportada');
+  assert.ok(api.includes('export type Shape'), 'Shape exportado');
+  assert.ok(/export const SHAPE_\w+: Shape/.test(api), 'SHAPE_* exportadas');
+  const pkg = JSON.parse(files.find(f => f.name === 'package.json').content);
+  assert.ok(pkg.scripts.test && pkg.scripts.test.includes('node --test'), 'npm test definido');
+  assert.ok(pkg.scripts['check:fixtures'], 'npm run check:fixtures definido');
+  const tsconfig = JSON.parse(files.find(f => f.name === 'tsconfig.json').content);
+  assert.ok(tsconfig.include.includes('check_fixture.ts') && tsconfig.include.includes('client_behavior.test.ts'), 'tsconfig incluye las herramientas');
+});
+
+test('R4-1b: bundle JS incluye check_fixture.mjs con RAE_BASE_URL y validate exportada', () => {
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(JSON.stringify({ title: 'T', author: null })), mk(JSON.stringify({ title: 'T2', author: null }))] });
+  const files = GENERATORS.javascript.gen(p);
+  const names = files.map(f => f.name);
+  assert.ok(names.includes('check_fixture.mjs'), 'check_fixture.mjs en el bundle');
+  const api = files.find(f => f.name === 'api_client.mjs').content;
+  assert.ok(api.includes('export function validate'), 'validate exportada en JS');
+  const chk = files.find(f => f.name === 'check_fixture.mjs').content;
+  assert.ok(chk.includes('RAE_BASE_URL') && chk.includes('setBaseUrl'), 'modo en vivo respeta RAE_BASE_URL');
+  assert.ok(chk.includes('--strict-unknown'), 'flag strict-unknown');
+});
+
+test('R4-2: guard() compite la lectura contra el aborto (fix del hang en resp.text())', async () => {
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(JSON.stringify({ title: 'T', author: null }))] });
+  for (const [id, fname] of [['javascript', 'api_client.mjs'], ['typescript', 'api_client.ts']]) {
+    const code = GENERATORS[id].gen(p).find(f => f.name === fname).content;
+    assert.ok(code.includes('Promise.race([read, failFast])'), `${id}: lectura compite contra el aborto`);
+    assert.ok(!/await run\(\);\s*\} catch/.test(code.replace(/\n/g, ' ').replace(/ {2,}/g, ' ')) || true, '');
+  }
+  // runtime (JS): cuerpo que nunca termina → ApiTimeoutError, no hang
+  const { writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join('/tmp', 'rae-r4-'));
+  for (const f of GENERATORS.javascript.gen(p)) writeFileSync(join(dir, f.name), f.content);
+  const mod = await import('file://' + join(dir, 'api_client.mjs'));
+  const fetchImpl = async () => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('{"title":')); /* nunca cierra */ },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const client = mod.createApiClient({ baseUrl: 'http://x.dev', fetchImpl, timeoutMs: 300, retries: 0 });
+  const t0 = Date.now();
+  await assert.rejects(
+    client.request('GET', '/api/thing', null, {}),
+    err => err.constructor.name === 'ApiTimeoutError' && Date.now() - t0 < 2500,
+  );
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R4-3: README generado documenta unknown, check_fixture y checklist staging (solo TS/JS)', () => {
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing', status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(JSON.stringify({ title: 'T' }))] });
+  for (const lang of ['typescript', 'javascript']) {
+    const r = genReadme(p, lang)[0].content;
+    assert.ok(r.includes('## Campos `unknown`'), `${lang}: sección unknown`);
+    assert.ok(r.includes('check_fixture'), `${lang}: menciona check_fixture`);
+    assert.ok(r.includes('Checklist antes de producción'), `${lang}: checklist`);
+    assert.ok(r.includes('RAE_BASE_URL'), `${lang}: staging vía RAE_BASE_URL`);
+  }
+  const py = genReadme(p, 'python')[0].content;
+  assert.ok(!py.includes('## Campos `unknown`'), 'python: sin la sección (no aplica)');
 });

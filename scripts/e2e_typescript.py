@@ -30,8 +30,8 @@ import subprocess
 import sys
 
 WORK = "/home/z/my-project/download/e2e-typescript"
-CORE = "/home/z/my-project/repo/docs/js/core"
-FIXTURE = "/home/z/my-project/repo/scripts/e2e_ts_fixture.mjs"
+CORE = "/home/z/my-project/work/rae-web/repo/docs/js/core"
+FIXTURE = "/home/z/my-project/work/rae-web/repo/scripts/e2e_ts_fixture.mjs"
 TSC = "/tmp/tstypes/node_modules/.bin/tsc"
 TSC_FLAGS = ["--noEmit", "--target", "ES2022", "--module", "NodeNext",
              "--moduleResolution", "NodeNext", "--lib", "ES2022,DOM",

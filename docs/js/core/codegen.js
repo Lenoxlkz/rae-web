@@ -17,6 +17,7 @@
  *  - Nombres de función únicos (sufijo _2, _3… si colisionan).
  */
 import { s, safeName } from './model.js';
+import { genCheckFixtureTs, genBehaviorTestTs, genCheckFixtureMjs } from './fixtures-tools.js';
 
 /* ------------------------------------------------------------------ */
 /* Utilidades compartidas                                             */
@@ -105,7 +106,7 @@ function argMapper(keys) {
 
 /** camelCase / PascalCase a partir de snake_case. */
 function camel(t) { return s(t).replace(/_+(.)/g, (_, c) => c.toUpperCase()); }
-function pascal(t) { const c = camel(t); return c.charAt(0).toUpperCase() + c.slice(1); }
+export function pascal(t) { const c = camel(t); return c.charAt(0).toUpperCase() + c.slice(1); }
 
 /** Llamada de ejemplo para el main(): prefiere un GET con respuesta JSON. */
 function demoCall(calls) {
@@ -476,7 +477,7 @@ export function genJavaScript(project) {
   L.push(' * error los campos requeridos ausentes o con tipo incompatible; los');
   L.push(' * opcionales pueden faltar o ser null; los campos extra se aceptan.');
   L.push(' */');
-  L.push('function validate(value, shape, path, issues) {');
+  L.push('export function validate(value, shape, path, issues) {');
   L.push('  if (shape === null || shape === undefined) return;');
   L.push('  if (Array.isArray(shape)) {');
   L.push('    if (!shape.includes(typeof value)) issues.push(`${path}: esperaba ${shape.join("|")}, llegó ${value === null ? "null" : typeof value}`);');
@@ -559,10 +560,25 @@ export function genJavaScript(project) {
   L.push('      const timer = this.timeoutMs > 0 ? setTimeout(() => timeoutCtrl.abort(), this.timeoutMs) : null;');
   L.push('      const onUserAbort = () => timeoutCtrl?.abort();');
   L.push('      userSignal?.addEventListener("abort", onUserAbort, { once: true });');
-  L.push('      // el temporizador cubre TAMBIÉN la lectura del cuerpo (resp.text())');
+  L.push('      // el temporizador cubre TAMBIÉN la lectura del cuerpo (resp.text());');
+  L.push('      // abort() no corta un resp.text() en curso si el cuerpo es un stream');
+  L.push('      // local (fixtures), así que la lectura compite contra el aborto.');
   L.push('      const guard = async (run) => {');
-  L.push('        try { return await run(); }');
-  L.push('        catch (err) {');
+  L.push('        const read = run();');
+  L.push('        const failFast = (timeoutCtrl?.signal ?? userSignal)');
+  L.push('          ? new Promise((_, rej) => {');
+  L.push('              const onAbort = () => rej(userSignal?.aborted && !timeoutCtrl?.signal.aborted');
+  L.push('                ? new Error("aborted")');
+  L.push('                : new ApiTimeoutError(path, this.timeoutMs));');
+  L.push('              const sig = timeoutCtrl?.signal ?? userSignal;');
+  L.push('              if (sig.aborted) onAbort();');
+  L.push('              else sig.addEventListener("abort", onAbort, { once: true });');
+  L.push('              read.catch(() => {}); // evita unhandled rejection en la carrera');
+  L.push('            })');
+  L.push('          : null;');
+  L.push('        try {');
+  L.push('          return await (failFast ? Promise.race([read, failFast]) : read);');
+  L.push('        } catch (err) {');
   L.push('          if (userSignal?.aborted) throw err;');
   L.push('          if (timeoutCtrl?.signal.aborted) throw new ApiTimeoutError(path, this.timeoutMs);');
   L.push('          throw err;');
@@ -725,7 +741,7 @@ export function genJavaScript(project) {
   for (const m of opMeta) {
     if (!m.shape) continue;
     L.push(`// Esquema mergeado de ${m.key}`);
-    L.push(`const SHAPE_${pascal(m.fn)} = ${JSON.stringify(m.shape)};`);
+    L.push(`export const SHAPE_${pascal(m.fn)} = ${JSON.stringify(m.shape)};`);
     L.push('');
   }
   // ---- una función por operación ----
@@ -783,6 +799,8 @@ export function genJavaScript(project) {
   return [
     { name: 'api_client.mjs', language: 'javascript', content: L.join('\n') },
     { name: 'demo.mjs', language: 'javascript', content: genJsDemo(opMeta) },
+    // verificación de contratos (JS): fixtures reales o en vivo (solo GET)
+    { name: 'check_fixture.mjs', language: 'javascript', content: genCheckFixtureMjs(opMeta) },
   ];
 }
 
@@ -1354,17 +1372,18 @@ export function genTypeScript(project) {
   L.push('');
   // ---- esquemas ----
   L.push('/** Esquema de forma: {__array} = array, {__opt} = opcional, {__empty_object} = objeto sin claves observadas. */');
-  L.push('type Shape = null | "string" | "number" | "boolean" | string[]');
+  L.push('export type Shape = null | "string" | "number" | "boolean" | string[]');
   L.push('  | { __array: Shape } | { __opt: Shape; __nullable?: boolean }');
   L.push('  | { __empty_object: true } | { [k: string]: Shape };');
   L.push('');
   L.push('/**');
   L.push(' * Valida la respuesta contra la forma observada mergeada. Tolerante por');
   L.push(' * diseño: solo son error los campos REQUERIDOS ausentes o con tipo');
-  L.push(' * incompatible; los opcionales (? en el tipo) pueden faltar o ser null;');
+  L.push(' incompatible; los opcionales (? en el tipo) pueden faltar o ser null;');
   L.push(' * los campos extra del servidor se aceptan (evolución compatible).');
+  L.push(' * Exportada para check_fixture.ts y la suite de comportamiento.');
   L.push(' */');
-  L.push('function validate(value: unknown, shape: Shape, path: string, issues: string[]): void {');
+  L.push('export function validate(value: unknown, shape: Shape, path: string, issues: string[]): void {');
   L.push('  if (shape === null || shape === undefined) return;');
   L.push('  if (Array.isArray(shape)) {');
   L.push('    if (!shape.includes(typeof value as never)) issues.push(`${path}: esperaba ${shape.join("|")}, llegó ${value === null ? "null" : typeof value}`);');
@@ -1465,9 +1484,25 @@ export function genTypeScript(project) {
   L.push('      // NOTA: el temporizador NO se limpia al llegar las cabeceras:');
   L.push('      // cubre también resp.text()/JSON.parse para que un cuerpo que se');
   L.push('      // atasca a mitad de envío caiga en ApiTimeoutError igualmente.');
+  L.push('      // OJO: abort() no interrumpe por sí solo un resp.text() ya en curso');
+  L.push('      // cuando el cuerpo es un stream local (fetch real sí corta el socket,');
+  L.push('      // pero un Response construido/fixture no está conectado al signal),');
+  L.push('      // así que se compite la lectura contra el aborto con Promise.race.');
   L.push('      const guard = async <R>(run: () => Promise<R>): Promise<R> => {');
+  L.push('        const read = run();');
+  L.push('        const failFast = (timeoutCtrl?.signal ?? userSignal)');
+  L.push('          ? new Promise<never>((_, rej) => {');
+  L.push('              const onAbort = () => rej(userSignal?.aborted && !timeoutCtrl?.signal.aborted');
+  L.push('                ? new DOMException("aborted", "AbortError")');
+  L.push('                : new ApiTimeoutError(path, this.timeoutMs));');
+  L.push('              const sig = timeoutCtrl?.signal ?? userSignal!;');
+  L.push('              if (sig.aborted) onAbort();');
+  L.push('              else sig.addEventListener("abort", onAbort, { once: true });');
+  L.push('              read.catch(() => {}); // evita unhandled rejection en la carrera');
+  L.push('            })');
+  L.push('          : null;');
   L.push('        try {');
-  L.push('          return await run();');
+  L.push('          return await (failFast ? Promise.race([read, failFast]) : read);');
   L.push('        } catch (err) {');
   L.push('          if (userSignal?.aborted) throw err; // cancelación del usuario: no reinterpretar');
   L.push('          if (timeoutCtrl?.signal.aborted) throw new ApiTimeoutError(path, this.timeoutMs);');
@@ -1595,7 +1630,7 @@ export function genTypeScript(project) {
     for (const m of opMeta) {
       if (!m.shape) continue;
       L.push(`/** Esquema mergeado de ${m.key} (todas las variantes capturadas). */`);
-      L.push(`const ${m.shapeConst}: Shape = ${JSON.stringify(m.shape)};`);
+      L.push(`export const ${m.shapeConst}: Shape = ${JSON.stringify(m.shape)};`);
       L.push('');
       L.push(`/** Respuesta de ${m.key}. Campos opcionales: no aparecían en todas las capturas. */`);
       const tsTypeStr = typeFromShapeV2(m.shape);
@@ -1619,6 +1654,10 @@ export function genTypeScript(project) {
   return [
     { name: 'api_client.ts', language: 'typescript', content: L.join('\n') },
     { name: 'demo.ts', language: 'typescript', content: genTsDemo(opMeta, host) },
+    // verificación de contratos: fixtures reales o en vivo (solo GET)
+    { name: 'check_fixture.ts', language: 'typescript', content: genCheckFixtureTs(opMeta, host) },
+    // comportamiento del transporte con fetch simulado (cero red)
+    { name: 'client_behavior.test.ts', language: 'typescript', content: genBehaviorTestTs(opMeta) },
     {
       name: 'tsconfig.json', language: 'json', content: JSON.stringify({
         compilerOptions: {
@@ -1631,7 +1670,7 @@ export function genTypeScript(project) {
           noEmit: true,
           skipLibCheck: true,
         },
-        include: ['api_client.ts', 'demo.ts'],
+        include: ['api_client.ts', 'demo.ts', 'check_fixture.ts', 'client_behavior.test.ts'],
       }, null, 2),
     },
     {
@@ -1643,6 +1682,9 @@ export function genTypeScript(project) {
           demo: 'tsx demo.ts',
           'demo:write': 'tsx demo.ts --write',
           typecheck: 'tsc --noEmit',
+          // suite de comportamiento: compila la suite a JS y la corre con node --test
+          test: 'tsc client_behavior.test.ts --outDir dist --target ES2022 --module NodeNext --moduleResolution NodeNext --types node && node --test dist/client_behavior.test.js',
+          'check:fixtures': 'tsx check_fixture.ts',
         },
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
       }, null, 2),
@@ -2387,6 +2429,35 @@ export function genReadme(project, langId) {
   }
   L.push('- Si el sitio rediseña su frontend, este cliente **no se rompe**: consume la misma API que la web (la ventaja sobre un scraper).');
   L.push('');
+  // ---- campos unknown (revisión 4, punto 2) ----
+  if (langId === 'typescript' || langId === 'javascript') {
+    L.push('## Campos `unknown` y verificación de contratos');
+    L.push('');
+    L.push('Los campos que en el tráfico capturado llegaron SIEMPRE como `null` (p. ej. `author`, `volume`) se tipan `unknown`: su tipo real no se pudo inferir. Antes de usarlos en tu código:');
+    L.push('');
+    L.push('1. Guarda respuestas reales en staging: `curl -s URL > fixtures/op.json`.');
+    L.push('2. Valídalas contra el contrato: `npx tsx check_fixture.ts fixtures/*.json` (o `node check_fixture.mjs fixtures/*.json`).');
+    L.push('3. Los `unknown` que lleguen CON valor se reportan como WARN: recaptura el tráfico para tiparlos.');
+    L.push('4. En CI, usa `--strict-unknown` para convertir esos WARN en FAIL.');
+    L.push('');
+    L.push('El typecheck solo confirma que compila; `check_fixture` confirma que el contrato coincide con respuestas reales.');
+    L.push('');
+    L.push('## Pruebas y entornos');
+    L.push('');
+    L.push('- **Comportamiento sin red** (TS): `npm test` — suite con fetch simulado: éxito JSON, cuerpo vacío, errores HTTP, timeout en la lectura, cancelación, reintentos y campos unknown.');
+    L.push('- **Smoke test de solo lectura**: `npm run demo` — nunca ejecuta escrituras; usa `RAE_BASE_URL=https://staging…` para apuntar a otro entorno sin tocar código.');
+    L.push('- **Escrituras** (`npm run demo:write`): usa staging o datos de prueba, NUNCA producción. Requiere confirmación interactiva, o `RAE_CONFIRM_WRITES=1 --yes` en CI. Recuerda que registrar vistas o enviar reportes NO son operaciones inocuas aunque parezcan de lectura.');
+    L.push('- **Límites de uso**: el demo pausa 300 ms entre llamadas; respeta los límites del sitio y no lo lances en bucle contra producción.');
+    L.push('');
+    L.push('### Checklist antes de producción');
+    L.push('');
+    L.push('- [ ] `npm run typecheck` sin errores');
+    L.push('- [ ] `npm test` (comportamiento del transporte) en verde');
+    L.push('- [ ] `check_fixture` con fixtures REALES de staging en verde');
+    L.push('- [ ] Smoke test de solo lectura en staging (`RAE_BASE_URL=… npm run demo`)');
+    L.push('- [ ] Escrituras probadas solo con datos de prueba');
+    L.push('');
+  }
   return [{ name: 'README.md', language: 'markdown', content: L.join('\n') }];
 }
 

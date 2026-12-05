@@ -23,7 +23,7 @@ import urllib.request
 API = "http://127.0.0.1:8000"
 DEMO = "http://127.0.0.1:8901/"
 WORK = "/home/z/my-project/download/e2e-server"
-CORE = "/home/z/my-project/repo/docs/js/core"
+CORE = "/home/z/my-project/work/rae-web/repo/docs/js/core"
 
 os.makedirs(WORK, exist_ok=True)
 
@@ -47,7 +47,7 @@ def main():
     env["RAE_OBSCURA_WS"] = "ws://127.0.0.1:9333/devtools/browser"
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8000"],
-        cwd="/home/z/my-project/repo/server", env=env,
+        cwd="/home/z/my-project/work/rae-web/repo/server", env=env,
         stdout=open(f"{WORK}/server.log", "w"), stderr=subprocess.STDOUT)
     try:
         # esperar health

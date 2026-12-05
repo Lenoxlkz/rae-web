@@ -79,7 +79,7 @@ de los clientes para que el código sea reproducible.
 
 `zip.js` implementa ZIP (método STORE) sin dependencias: cabeceras locales,
 directorio central, CRC32 tabulado y nombres UTF-8. Funciona idéntico en
-navegador y Node (así lo testean los 60 tests del core).
+navegador y Node (así lo testean los 64 tests del core).
 
 ## El papel de Obscura
 
