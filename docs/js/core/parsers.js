@@ -48,6 +48,24 @@ export function parseCurl(text) {
   const input = String(text || '').trim();
   if (!input) { res.errors.push('Entrada vacía.'); return res; }
 
+  // U-3: varios comandos curl pegados de golpe (&&, ;, o en líneas).
+  // Cada bloque se parsea por separado y se concatenan llamadas+avisos.
+  const blocks = input
+    .replace(/\\\s*\n\s*/g, ' ')                    // saltos de línea con \
+    .split(/\s*(?:&&|\|\||;)\s*|\n\s*(?=curl\s)/i)  // separadores o "curl" en nueva línea
+    .map(b => b.trim())
+    .filter(Boolean);
+  const curlBlocks = blocks.filter(b => /^curl\s/i.test(b));
+  if (curlBlocks.length > 1) {
+    for (const b of curlBlocks) {
+      const sub = parseCurl(b);
+      res.calls.push(...sub.calls);
+      res.errors.push(...sub.errors);
+      res.warnings.push(`[comando ${curlBlocks.indexOf(b) + 1}/${curlBlocks.length}]` , ...sub.warnings);
+    }
+    return res;
+  }
+
   // Quitar "curl " inicial y saltos de línea con \
   let line = input.replace(/^curl\s+/i, '').replace(/\\\s*\n\s*/g, ' ');
   const argv = splitShellLine(line);
@@ -109,7 +127,10 @@ export function parseCurl(text) {
   if (!url) { res.errors.push('El comando cURL no incluye ninguna URL.'); return res; }
   if (!/^https?:\/\//i.test(url)) {
     if (url.includes('://')) { res.warnings.push(`Esquema inusual: ${url}`); }
-    else url = 'https://' + url;
+    // U-4: anteponer https:// solo a lo que PARECE un host (dominio con
+    // punto, puerto opcional). "hola esto no es un curl" no es una URL.
+    else if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(:\d+)?([\/?#].*)?$/i.test(url)) url = 'https://' + url;
+    else { res.errors.push(`"${url.slice(0, 60)}" no parece una URL.`); return res; }
   }
 
   // query params
@@ -146,7 +167,7 @@ export function parseCurl(text) {
   }
 
   call.url = url;
-  call.method = method || 'GET';
+  call.method = String(method || 'GET').toUpperCase().match(/^[A-Z]+/)?.[0] || 'GET';
   call.headers = headers;
   call.cookies = cookies;
   if (Object.keys(cookies).length && !headers['Cookie']) {
@@ -199,7 +220,7 @@ export function parseHar(textOrObj) {
       if (!/^https?:/i.test(url)) continue;
       const call = new HttpCall({});
       call.url = url;
-      call.method = (req.method || 'GET').toUpperCase();
+      call.method = String(req.method || 'GET').toUpperCase().match(/^[A-Z]+/)?.[0] || 'GET';
       call.status = resp.status ?? null;
       call.mimeType = mime || null;
       call.headers = {};
@@ -259,6 +280,9 @@ export function parseCallsArray(obj) {
 export function parseAuto(text) {
   const t = String(text || '').trim();
   if (!t) { const r = new ParseResult(); r.errors.push('Entrada vacía.'); return r; }
+  // U-4: texto que NO empieza por curl ni es JSON → error claro, sin
+  // "adivinar" una URL falsa (antes "hola esto no es un curl" importaba
+  // https://hola como llamada de mentira).
   if (/^\s*curl\s/i.test(t)) return parseCurl(t);
   if (t.startsWith('{') || t.startsWith('[')) {
     try {
@@ -273,6 +297,6 @@ export function parseAuto(text) {
     }
   }
   const r = new ParseResult();
-  r.errors.push('Formato no reconocido: pega un comando cURL o un HAR JSON.');
+  r.errors.push('Formato no reconocido: pega un comando cURL (empieza por "curl ") o un HAR JSON (empieza por "{").');
   return r;
 }

@@ -29,6 +29,15 @@ tokens y sesiones vivas. El diseño asume:
   y `metadata.google.internal`. La resolución DNS se re-verifica tras
   `getaddrinfo` (anti DNS-rebinding básico). `RAE_ALLOW_PRIVATE=1` desactiva
   la protección SOLO para desarrollo local (así se probaron los E2E).
+- **Sesiones y WebSocket (S-3)**: `/api/capture/start` devuelve un `token`
+  que el WS interactivo (`/ws/capture/{sid}?token=…`) exige; sin él cierra
+  con 4403. El 409 de «sesión en curso» sigue devolviendo el `session_id`
+  (necesario para que la pestaña del dueño reconecte tras recargar), pero
+  quien solo vea ese 409 no puede conectarse al WS ni inyectar input en el
+  navegador embebido. **Limitación residual**: `GET /api/capture/{sid}`,
+  `/stop`, `/har` y `DELETE` no exigen token (compatibilidad con la UI y los
+  tests): quien conozca el sid puede leer la captura o parar la sesión,
+  aunque no controlar el navegador.
 - **Recursos**: máx. 20 sesiones concurrentes (429 al superar), cuerpos
   truncados a 64 KB, sesiones purgadas tras su ventana de vida.
 - **Navegador**: Obscura corre sin estado persistente por defecto; para el

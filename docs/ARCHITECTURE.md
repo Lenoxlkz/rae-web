@@ -10,7 +10,7 @@ rae-web tiene dos partes desacopladas que se pueden usar por separado:
 │                                                                  │
 │  ┌──────────┐   ┌────────────┐   ┌───────────┐   ┌────────────┐  │
 │  │ Capturar │──▶│   Curar    │──▶│  Generar  │──▶│ Descargar  │  │
-│  │ cURL/HAR │   │ selección  │   │ 9 langs + │   │ ZIP/copy   │  │
+│  │ cURL/HAR │   │ selección  │   │ 11 salidas│   │ ZIP/copy   │  │
 │  │ /server  │   │ y nombres  │   │ OpenAPI   │   │            │  │
 │  └──────────┘   └────────────┘   └───────────┘   └────────────┘  │
 │        │               │                │                         │
@@ -79,7 +79,7 @@ de los clientes para que el código sea reproducible.
 
 `zip.js` implementa ZIP (método STORE) sin dependencias: cabeceras locales,
 directorio central, CRC32 tabulado y nombres UTF-8. Funciona idéntico en
-navegador y Node (así lo testean los 30 tests del core).
+navegador y Node (así lo testean los 54 tests del core).
 
 ## El papel de Obscura
 

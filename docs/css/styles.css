@@ -58,7 +58,7 @@ body {
 .topbar .spacer { flex: 1; }
 
 .icon-btn {
-  width: 38px; height: 38px;
+  width: 42px; height: 42px;   /* U-7: target táctil >= 40px */
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg-card);
@@ -183,7 +183,7 @@ label.field {
   font-family: var(--font);
   font-size: 0.8rem;
   font-weight: 600;
-  padding: 9px 8px;
+  padding: 12px 8px;   /* U-7: target táctil >= 40px */
   border-radius: 8px;
   cursor: pointer;
   white-space: nowrap;
@@ -563,4 +563,10 @@ kbd {
 
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
+}
+
+/* U-2: indicador de pantalla activa en la barra inferior */
+.bottom-bar .btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
 }

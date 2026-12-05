@@ -9,6 +9,9 @@ import os
 import sys
 import time
 
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -241,3 +244,266 @@ def test_mode_exclusion_409():
         assert d["engine"] == "interactive"
     finally:
         SESSIONS.pop("testsid", None)
+
+
+# ---------------------------------------------------------------- S-1: goto
+
+def test_ws_goto_file_blocked(monkeypatch):
+    """S-1: goto a file:///etc/passwd por el WS NO navega ni captura file://.
+
+    Regresión del PoC del juez: antes apply_input llamaba page.goto(msg["url"])
+    sin validar; un atacante con el sid podía leer archivos locales y verlos
+    en GET /api/capture/{sid} y /har. Ahora:
+      - el goto pasa por check_target_url (esquema + SSRF) y se descarta;
+      - context.route aborta cualquier request no http/https.
+
+    Este test levanta una sesión interactiva REAL (hilo capturador con
+    _new_chrome_page parcheado), envía el goto por el WebSocket y comprueba
+    que nunca llega a page.goto, que no hay llamadas file:// en la sesión y
+    que page_url sigue siendo https.
+    """
+    import threading
+    import app.main as m
+
+    gotos = []       # URLs que llegaron a page.goto
+    handlers = []    # interceptadores instalados con context.route
+
+    class FakeRoute:
+        def __init__(self, url):
+            self.url, self.aborted, self.continued = url, False, False
+
+        async def abort(self):
+            self.aborted = True
+
+        async def continue_(self):
+            self.continued = True
+
+    class FakeRequest:
+        def __init__(self, url):
+            self.url = url
+
+    class FakeContext:
+        def route(self, pattern, handler):
+            handlers.append(handler)
+
+        def new_cdp_session(self, page):
+            class Cdp:
+                def send(self, *a, **kw):
+                    return {"data": ""}
+
+                def detach(self):
+                    pass
+            return Cdp()
+
+        def close(self):
+            pass
+
+    class FakePage:
+        url = "https://example.com/"
+
+        def goto(self, url, **kw):
+            gotos.append(url)
+
+        def on(self, *a, **kw):
+            pass
+
+        def content(self):
+            return "<html></html>"
+
+    fake_ctx = FakeContext()
+    fake_page = FakePage()
+    fake_page.context = fake_ctx   # page.context.new_cdp_session(page)
+
+    def fake_new_chrome_page(p, url, viewport=None):
+        return fake_ctx, fake_page
+
+    monkeypatch.setattr(m, "_new_chrome_page", fake_new_chrome_page)
+    orig_max = m.INTERACTIVE_MAX_S
+    m.INTERACTIVE_MAX_S = 8.0     # margen para el intercambio por WS
+    try:
+        r = client.post("/api/capture/start",
+                        json={"url": "https://example.com",
+                              "engine": "interactive", "wait_ms": 50})
+        assert r.status_code == 200, r.text
+        sid = r.json()["session_id"]
+        stoken = r.json()["token"]   # S-3: el start devuelve el token del WS
+
+        # esperar a que el hilo interactivo tenga el "navegador" listo
+        deadline = time.time() + 10
+        while time.time() < deadline and m.SESSIONS[sid].page is None:
+            time.sleep(0.05)
+        assert m.SESSIONS[sid].page is not None, "el navegador no arrancó"
+        assert handlers, "context.route (bloqueo de esquemas) no se instaló"
+
+        with client.websocket_connect(f"/ws/capture/{sid}?token={stoken}") as ws:
+            ws.send_text('{"type": "goto", "url": "file:///etc/passwd"}')
+            # dar tiempo al hilo capturador a drenar la cola y aplicar el input
+            deadline = time.time() + 5
+            s = m.SESSIONS[sid]
+            while time.time() < deadline and not s.warnings:
+                time.sleep(0.1)
+            assert any("file:///etc/passwd" in w for w in s.warnings), s.warnings
+
+        s = m.SESSIONS[sid]
+        # el goto a file:// NUNCA llegó al navegador
+        assert "file:///etc/passwd" not in gotos, gotos
+        # la sesión no contiene ninguna llamada a file://
+        assert not any(c.get("url", "").startswith("file:") for c in s.calls)
+        # page_url sigue en https (no cambió a file:)
+        assert not (s.page_url or "").startswith("file:")
+        # el HAR tampoco puede contener entradas file://
+        # (sin llamadas => sin entradas file:// garantizado arriba)
+
+        # limpieza: parar la sesión y esperar a que el hilo termine
+        client.post(f"/api/capture/{sid}/stop")
+        deadline = time.time() + 10
+        while time.time() < deadline and m.SESSIONS[sid].finished_at is None:
+            time.sleep(0.1)
+        client.delete(f"/api/capture/{sid}")
+    finally:
+        m.INTERACTIVE_MAX_S = orig_max
+
+
+def test_block_non_http_aborts_local_schemes():
+    """S-1: el interceptador de esquemas aborta file:// y deja pasar https."""
+    import asyncio
+    import app.main as m
+
+    class FakeRoute:
+        """Espejo del API sync de Playwright: handlers SÍNCRONOS (un handler
+        async en sync_playwright nunca se ejecutaría — ver _block_non_http)."""
+        def __init__(self, url):
+            self.url, self.aborted, self.continued = url, False, False
+
+        def abort(self):
+            self.aborted = True
+
+        def continue_(self):
+            self.continued = True
+
+    class FakeRequest:
+        def __init__(self, url):
+            self.url = url
+
+    handlers = []
+
+    class FakeContext:
+        def route(self, pattern, handler):
+            handlers.append(handler)
+
+    m._block_non_http(FakeContext())
+    assert handlers, "context.route no se instaló"
+
+    for url, want_abort in [
+        ("file:///etc/passwd", True),
+        ("chrome://settings", True),
+        ("about:blank", True),
+        ("data:text/html,<h1>x</h1>", True),
+        ("blob:https://a.com/x", True),
+        ("http://example.com/", False),
+        ("https://example.com/", False),
+    ]:
+        r = FakeRoute(url)
+        handlers[0](r, FakeRequest(url))   # síncrono, como sync_playwright
+        assert r.aborted is want_abort, f"{url} abort={r.aborted}"
+        assert r.continued is (not want_abort), f"{url} continued={r.continued}"
+
+
+# ---------------------------------------------------------------- S-2: SSRF IPv6
+
+@pytest.mark.parametrize("url", [
+    # IPv6 del PoC del juez: todas deben rechazarse (400)
+    "http://[::ffff:127.0.0.1]/",            # IPv4-mapped loopback
+    "http://[::ffff:169.254.169.254]/",      # IPv4-mapped metadata
+    "http://[::ffff:10.0.0.1]/",             # IPv4-mapped privada
+    "http://[::ffff:192.168.1.1]/",          # IPv4-mapped privada
+    "http://[fd12::1]/",                     # unique-local (fc00::/7)
+    "http://[2002:7f00:1::]/",               # 6to4 de 127.0.0.1
+    # regresión: los casos IPv4/hostname que ya se bloqueaban
+    "http://localhost/x",
+    "http://127.0.0.1/x",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/x",
+    "http://192.168.1.1/x",
+    "http://172.16.0.1/x",
+    "http://172.31.255.255/x",
+    "http://[::1]/x",
+    "http://[fe80::1]/x",
+    # esquemas no http/https
+    "file:///etc/passwd",
+    "gopher://127.0.0.1:6379/_x",
+])
+def test_reject_private_or_non_http_url(url):
+    r = client.post("/api/capture/start", json={"url": url, "engine": "mock"})
+    assert r.status_code == 400, f"{url} debería rechazarse: {r.text}"
+
+
+def test_public_url_still_accepted():
+    r = client.post("/api/capture/start",
+                    json={"url": "https://example.com", "engine": "mock"})
+    assert r.status_code == 200, r.text
+    _wait_done(r.json()["session_id"])   # no dejar sesiones activas para los demás tests
+
+
+def test_is_private_url_ipv6_mapped():
+    """S-2: unitario de _is_private_url con equivalentes IPv6."""
+    from app.main import _is_private_url
+    for url in ("http://[::ffff:127.0.0.1]/", "http://[::ffff:169.254.169.254]/",
+                "http://[fd12::1]/", "http://[::1]/", "http://[fe80::1]/",
+                "http://[2002:7f00:1::]/"):
+        assert _is_private_url(url), f"{url} debe ser privada"
+    assert not _is_private_url("https://example.com/")
+
+
+# ---------------------------------------------------------------- S-3: token WS
+
+def test_ws_requires_token():
+    """S-3: el WS interactivo exige ?token=; sin él o erróneo cierra 4403.
+
+    El 409 sigue devolviendo session_id (reconexión del owner), pero quien
+    solo tenga el sid no puede conectarse al WS ni inyectar input.
+    """
+    from app.main import SESSIONS, Session
+    s = Session(session_id="tok-sid", url="https://example.com",
+                engine="interactive", token="secreto123")
+    s.interactive = True
+    s.status = "live"
+    s.page = object()   # navegador "listo" para no esperar
+    SESSIONS["tok-sid"] = s
+    try:
+        # (b) sin token → rechazo
+        with pytest.raises(WebSocketDisconnect) as ei:
+            with client.websocket_connect("/ws/capture/tok-sid"):
+                pass
+        assert ei.value.code == 4403
+        # token incorrecto → rechazo
+        with pytest.raises(WebSocketDisconnect) as ei:
+            with client.websocket_connect("/ws/capture/tok-sid?token=malo"):
+                pass
+        assert ei.value.code == 4403
+        # (c) token correcto → conecta (salimos enseguida: basta que acepte)
+        with client.websocket_connect("/ws/capture/tok-sid?token=secreto123") as ws:
+            ws.send_text('{"type": "click", "x": 1, "y": 1}')
+            # el input quedó encolado en la sesión
+            msg = s.input_q.get(timeout=2)
+            assert msg["type"] == "click"
+    finally:
+        SESSIONS.pop("tok-sid", None)
+
+
+def test_start_returns_token():
+    """S-3: la respuesta de /start incluye el token de sesión."""
+    # esperar a que no quede ninguna sesión activa (exclusión mutua de modos)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if not any(s.status in ("starting", "live") for s in SESSIONS.values()):
+            break
+        time.sleep(0.2)
+    r = client.post("/api/capture/start",
+                    json={"url": "https://example.com", "engine": "mock",
+                          "wait_ms": 50})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["session_id"]
+    assert data["token"], "el start debe devolver el token del WS"
+    _wait_done(data["session_id"])

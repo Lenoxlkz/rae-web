@@ -178,6 +178,8 @@ class Session:
     input_q: "queue.Queue[dict]" = field(default_factory=queue.Queue)  # input del usuario
     page_url: str = ""                # URL actual de la página (interactivo)
     frames_sent: int = 0              # frames servidos por el WebSocket
+    warnings: list[str] = field(default_factory=list)  # avisos (p. ej. goto bloqueado)
+    token: str = ""                   # secreto de sesión: lo exige el WS (S-3)
 
     def public(self, include_calls: bool = True) -> dict[str, Any]:
         out = {
@@ -191,6 +193,7 @@ class Session:
             "error": self.error,
             "page_url": self.page_url,
             "frames_sent": self.frames_sent,
+            "warnings": list(self.warnings),
         }
         if include_calls:
             out["calls"] = self.calls
@@ -255,9 +258,16 @@ def _profile_dir(url: str) -> str:
 # Utilidades de seguridad
 # ---------------------------------------------------------------------------
 
-_PRIVATE_PREFIXES = ("127.", "10.", "192.168.", "169.254.", "0.0.0.0")
-
 def _is_private_url(url: str) -> bool:
+    """True si la URL apunta a una IP privada/loopback/reservada (anti-SSRF).
+
+    S-2: la validación anterior comparaba prefijos de string y las direcciones
+    IPv6 la saltaban (http://[::ffff:127.0.0.1]/ mapea a 127.0.0.1 pero no
+    empieza por "127."). Ahora cada IP devuelta por getaddrinfo se interpreta
+    con el módulo `ipaddress` de la stdlib, incluidos los equivalentes IPv4
+    de direcciones IPv4-mapped (::ffff:a.b.c.d) y 6to4 (2002::/16).
+    """
+    import ipaddress
     import socket
     from urllib.parse import urlparse
     try:
@@ -266,25 +276,27 @@ def _is_private_url(url: str) -> bool:
         return True
     if host in ("localhost", "metadata.google.internal"):
         return True
-    if host.startswith(_PRIVATE_PREFIXES) or host.startswith("172."):
-        if host.startswith("172."):
-            try:
-                second = int(host.split(".")[1])
-                if 16 <= second <= 31:
-                    return True
-            except ValueError:
-                pass
-        else:
-            return True
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception:
         return False
     for info in infos:
-        ip = info[4][0]
-        if ip.startswith(_PRIVATE_PREFIXES) or ip == "::1" or ip.startswith("fe80:"):
-            return True
-    return ip.startswith("169.254.") if infos else False
+        raw = info[4][0].split("%", 1)[0]   # zona de enlace: fe80::1%eth0
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            return True   # algo no interpretable: cerrar la puerta
+        candidates = [addr]
+        if addr.version == 6:
+            if addr.ipv4_mapped is not None:
+                candidates.append(addr.ipv4_mapped)
+            if addr.sixtofour is not None:
+                candidates.append(addr.sixtofour)
+        for a in candidates:
+            if (a.is_private or a.is_loopback or a.is_link_local or
+                    a.is_reserved or a.is_multicast or a.is_unspecified):
+                return True
+    return False
 
 
 def check_target_url(url: str) -> None:
@@ -297,6 +309,37 @@ def check_target_url(url: str) -> None:
 # ---------------------------------------------------------------------------
 # Capturadores
 # ---------------------------------------------------------------------------
+
+def _block_non_http(context) -> None:
+    """S-1 (endurecimiento): aborta cualquier request de esquema no http/https.
+
+    La validación de `goto` cubre la navegación pedida por el usuario, pero la
+    página puede intentar redirigir a file://, chrome://, about:, data: o blob:
+    por su cuenta. context.route intercepta TODAS las peticiones del contexto
+    (navegación y subrecursos) antes de que salgan: se abortan si su esquema
+    no es http/https. Así nada local puede cargarse ni llegar a la captura.
+
+    NOTA: el handler es SÍNCRONO a propósito. Estamos dentro de sync_playwright:
+    un handler `async def` nunca se ejecutaría (RuntimeWarning "was never
+    awaited") y route.continue_() no se llamaría, colgando TODAS las peticiones
+    del navegador. La API sync de Playwright exige handlers síncronos.
+    """
+    from urllib.parse import urlparse
+
+    def _handler(route, request):
+        try:
+            scheme = urlparse(request.url).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme not in ("http", "https"):
+            route.abort()
+            return
+        route.continue_()
+
+    try:
+        context.route("**/*", _handler)
+    except Exception as e:
+        print(f"[rae-web] no se pudo instalar el bloqueo de esquemas: {e}", flush=True)
 
 
 def _record_call(live: "_LiveCalls", req) -> dict[str, Any] | None:
@@ -423,6 +466,9 @@ def _run_browser_capture(session: Session, wait_ms: int, max_calls: int,
                 context = browser.new_context()
             try:
                 page = context.pages[0] if ctx else context.new_page()
+
+                # S-1: nada de esquemas no http/https (file:, chrome:, …)
+                _block_non_http(context)
 
                 def on_request(req):
                     call = _record_call(live, req)
@@ -589,6 +635,15 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
             elif msg["type"] == "key":
                 page.keyboard.press(msg.get("key", "Enter"))
             elif msg["type"] == "goto":
+                # S-1: el input del usuario NO es de confianza: sin esto, un
+                # goto a file:///etc/passwd leería archivos locales y los
+                # expondría en la captura. Misma validación que /api/capture/start.
+                try:
+                    check_target_url(msg["url"])
+                except HTTPException as e:
+                    session.warnings = session.warnings + [
+                        f"goto bloqueado a {msg.get('url')!r}: {e.detail}"]
+                    return
                 page.goto(msg["url"], wait_until="domcontentloaded", timeout=45000)
         except Exception:
             pass
@@ -601,6 +656,9 @@ def capture_interactive_run(session: Session, wait_ms: int, max_calls: int) -> N
         with sync_playwright() as p:
             ctx, page = _new_chrome_page(p, session.url)
             session.page = page
+
+            # S-1: nada de esquemas no http/https (file:, chrome:, …)
+            _block_non_http(ctx)
 
             def on_request(req):
                 call = _record_call(live, req)
@@ -896,7 +954,9 @@ def start_capture(req: StartRequest):
             for s in done[:len(SESSIONS) - MAX_SESSIONS + 1]:
                 SESSIONS.pop(s.session_id, None)
         sid = secrets.token_hex(8)
-        session = Session(session_id=sid, url=req.url, engine=engine, status="starting")
+        stoken = secrets.token_hex(8)   # S-3: secreto para el WS del interactivo
+        session = Session(session_id=sid, url=req.url, engine=engine,
+                          status="starting", token=stoken)
         if engine == "interactive":
             session.interactive = True
         SESSIONS[sid] = session
@@ -907,7 +967,10 @@ def start_capture(req: StartRequest):
 
     th = threading.Thread(target=_safe_run, args=(session, req.wait_ms, req.max_calls), daemon=True)
     th.start()
-    return {"session_id": sid, "status": "starting", "engine": engine, "poll": f"/api/capture/{sid}"}
+    # el token viaja UNA vez aquí: quien solo ve el 409 de "sesión en curso"
+    # obtiene el sid pero NO puede conectarse al WS sin este secreto (S-3)
+    return {"session_id": sid, "token": stoken, "status": "starting",
+            "engine": engine, "poll": f"/api/capture/{sid}"}
 
 
 def _kill_stray_browsers(exclude_engine: str) -> None:
@@ -1021,10 +1084,16 @@ async def ws_capture(ws: WebSocket, sid: str):
     El input se encola en session.input_q y el hilo capturador lo aplica a
     la página (la API sync de Playwright no es thread-safe: solo su hilo
     dueño la toca). Cada input marca actividad reciente del usuario.
+
+    S-3: se exige ?token=<token de sesión> (el que devolvió /start). Sin él,
+    conocer el session_id (p. ej. viendo el 409) no permite conectarse.
     """
     session = SESSIONS.get(sid)
     if not session or not session.interactive:
         await ws.close(code=4404)
+        return
+    if session.token and ws.query_params.get("token") != session.token:
+        await ws.close(code=4403)
         return
     await ws.accept()
 

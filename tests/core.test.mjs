@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { mkdtempSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CORE = join(HERE, '..', 'docs', 'js', 'core');
@@ -584,4 +585,213 @@ test('Project.selectedCalls filtra y guessBaseUrl deduce', () => {
   p.calls[1].selected = false;
   assert.equal(p.selectedCalls.length, 1);
   assert.equal(p.guessBaseUrl(), 'api.tienda.dev');
+});
+
+/* ------------------------- S-4: sanitización de method ------------------------- */
+
+test('S-4: HttpCall sanea el method a [A-Z] (XSS por HAR malicioso)', () => {
+  const bad = 'GET<img src=x onerror=alert(1)>';
+  const c = new HttpCall({ method: bad });
+  assert.ok(!c.method.includes('<'), `method sin '<': ${c.method}`);
+  assert.ok(!c.method.includes('>'), `method sin '>': ${c.method}`);
+  assert.equal(c.method, 'GET');
+  // entidades numéricas que sobreviven a toUpperCase tampoco pasan
+  const c2 = new HttpCall({ method: 'GET&#60;/script&#62;' });
+  assert.equal(c2.method, 'GET');
+  // método vacío tras saneo → GET
+  assert.equal(new HttpCall({ method: '<<>>' }).method, 'GET');
+  // render normal NO se rompe
+  for (const m of ['GET', 'POST', 'HEAD', 'PATCH', 'PUT', 'DELETE', 'OPTIONS']) {
+    assert.equal(new HttpCall({ method: m }).method, m);
+  }
+});
+
+test('S-4: parseHar con method malicioso produce un method saneado', () => {
+  const har = {
+    log: {
+      entries: [{
+        request: { method: 'GET<img src=x onerror=alert(1)>', url: 'https://a.com/x',
+                   headers: [], queryString: [], cookies: [] },
+        response: { status: 200, headers: [], content: { mimeType: 'application/json', text: '{}' } },
+      }],
+    },
+  };
+  const r = parseHar(har);
+  assert.equal(r.calls.length, 1);
+  assert.ok(!r.calls[0].method.includes('<'), r.calls[0].method);
+  assert.equal(r.calls[0].method, 'GET');
+  // estados normales no se alteran
+  const ok = parseHar(JSON.stringify({
+    log: { entries: [{ request: { method: 'POST', url: 'https://a.com/y', headers: [], queryString: [], cookies: [] },
+      response: { status: 204, headers: [], content: { mimeType: 'application/json' } } }] },
+  }));
+  assert.equal(ok.calls[0].method, 'POST');
+  assert.equal(ok.calls[0].status, 204);
+});
+
+/* ------------------------- A-1: hidratación a HttpCall ------------------------- */
+
+test('A-1: objeto plano del servidor se hidrata a HttpCall (toJSON y generador)', () => {
+  // simula la secuencia de importResult: proyecto con 1 HttpCall real +
+  // concatenación de objetos planos (los que devuelve GET /api/capture/{sid})
+  const real = new HttpCall({ method: 'GET', url: 'https://a.dev/api/products?limit=5',
+    status: 200, mimeType: 'application/json', responseBody: '{"items": []}' });
+  const plain = { id: 'srv1', method: 'GET', url: 'https://a.dev/api/users/42',
+    status: 200, mimeType: 'application/json', query: {}, headers: {},
+    responseBody: '{"id": "42", "name": "Ana"}', selected: true };
+  // el fix: hidratar en un punto antes de concatenar
+  const hydrated = plain instanceof HttpCall ? plain : new HttpCall(plain);
+  const calls = [real, hydrated];
+  const p = new Project({ name: 'T', calls });
+  // toJSON de TODO (antes: "c.toJSON is not a function" con el objeto plano)
+  const json = JSON.parse(JSON.stringify(p.toJSON()));
+  assert.equal(json.calls.length, 2);
+  assert.equal(json.calls[1].method, 'GET');
+  // el generador python produce un nombre razonable (get_...), no "item"
+  const py = GENERATORS.python.gen(p)[0].content;
+  assert.ok(/def get_(users_42|user)\(/.test(py) || py.includes('def get_users'), py.match(/def \w+/g));
+  assert.ok(!py.includes('def item'), 'el nombre no debe ser "item"');
+  assert.ok(!py.includes('item_2'), 'ni "item_2"');
+});
+
+/* ------------------------- A-2/L-3/A-3: genJavaScript unificado con TS ------------------------- */
+
+test('L-3: shape JS de variantes con null incluye __nullable (mergeShapesStrict)', () => {
+  const v1 = JSON.stringify({ a: 'x', b: 'y', c: null, d: 'str' });
+  const v2 = JSON.stringify({ a: 'x', c: 'z', d: 42 });
+  const mk = r => new HttpCall({ method: 'GET', url: 'https://a.dev/api/thing',
+    status: 200, mimeType: 'application/json', responseBody: r });
+  const p = new Project({ name: 'T', calls: [mk(v1), mk(v2)] });
+  const js = GENERATORS.javascript.gen(p)[0].content;
+  const m = js.match(/const SHAPE_GetApiThing = (\{.*\});/);
+  assert.ok(m, 'SHAPE_GetApiThing declarada en JS');
+  const shape = JSON.parse(m[1].replace(/"/g, '"'));
+  // b solo está en una variante → __opt; c fue null en una → __nullable
+  assert.equal(shape.b.__opt, 'string');
+  assert.equal(shape.c.__nullable, true);
+  // a está en ambas → requerida
+  assert.equal(shape.a, 'string');
+});
+
+test('A-2: el request() JS limpia el timer DESPUÉS de leer el cuerpo', () => {
+  const code = GENERATORS.javascript.gen(project)[0].content;
+  // el guard cubre resp.text() (lectura del cuerpo)
+  assert.ok(code.includes('guard(() => resp.text())'), 'resp.text() dentro del guard');
+  // el finally con clearTimeout está DESPUÉS del procesamiento del cuerpo
+  const idxText = code.indexOf('const text = await guard(() => resp.text())');
+  const idxFinally = code.indexOf('} finally {', idxText);
+  const idxClear = code.indexOf('clearTimeout', idxFinally);
+  assert.ok(idxText > -1 && idxFinally > idxText, 'hay un try/finally tras la lectura del cuerpo');
+  assert.ok(idxClear > idxText, 'clearTimeout DESPUÉS de resp.text()');
+  // y el finally del try del fetch ya no mata el timer con las cabeceras:
+  // el primer clearTimeout del catch no va seguido de finally en el mismo try
+  const fetchTry = code.indexOf('let resp;');
+  const firstFinally = code.indexOf('} finally {', fetchTry);
+  assert.ok(firstFinally > idxText, 'el finally del fetch-try desaparece (timer vivo tras cabeceras)');
+});
+
+test('A-3: cuerpo {} produce SHAPE __empty_object también en JS', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/reactions',
+      status: 200, mimeType: 'application/json', responseBody: '{}' }),
+  ]});
+  const js = GENERATORS.javascript.gen(p)[0].content;
+  assert.ok(/SHAPE_GetApiReactions = \{"__empty_object":true\}/.test(js),
+    'SHAPE con __empty_object en el cliente JS');
+  // y el validate() JS tiene la rama __empty_object (igual que el TS)
+  assert.ok(js.includes('"__empty_object" in shape'), 'rama __empty_object en validate() JS');
+});
+
+/* ------------------------- F-1: OpenAPI con plantillas de ruta ------------------------- */
+
+test('F-1: OpenAPI consolida /api/users/42 y /43 en UN path con {user_id}', async () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/users/42',
+      status: 200, mimeType: 'application/json', responseBody: '{"id": "42"}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/users/43',
+      status: 200, mimeType: 'application/json', responseBody: '{"id": "43"}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/mangas?order=new',
+      query: { order: 'new' }, status: 200, mimeType: 'application/json',
+      responseBody: '{"data": []}' }),
+  ]});
+  const spec = JSON.parse(GENERATORS.openapi.gen(p)[0].content);
+  const paths = Object.keys(spec.paths);
+  assert.ok(paths.includes('/api/users/{user_id}'), `paths=${paths}`);
+  assert.ok(!paths.includes('/api/users/42') && !paths.includes('/api/users/43'),
+    'los literales no generan paths propios');
+  assert.equal(Object.keys(spec.paths['/api/users/{user_id}']).length, 1, 'UNA operación');
+  const op = spec.paths['/api/users/{user_id}'].get;
+  const pathParam = op.parameters.find(x => x.in === 'path');
+  assert.equal(pathParam.name, 'user_id', 'el nombre del parámetro coincide con la llave');
+  // operationId único
+  const ids = Object.values(spec.paths).flatMap(item => Object.values(item).map(o => o.operationId));
+  assert.equal(new Set(ids).size, ids.length, 'operationIds únicos');
+  // valida con el validador oficial (openapi-spec-validator, en el python del sandbox)
+  const { spawnSync } = await import('node:child_process');
+  const { writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const tmp = join('/tmp', 'rae-openapi-test.json');
+  writeFileSync(tmp, JSON.stringify(spec));
+  const r = spawnSync('python3', ['-c',
+    'import json,sys; from openapi_spec_validator import validate_spec; ' +
+    'validate_spec(json.load(open(sys.argv[1]))); print("VALID")', tmp],
+    { encoding: 'utf8' });
+  rmSync(tmp, { force: true });
+  assert.equal(r.stdout.trim(), 'VALID', `validador oficial: ${r.stderr.slice(0, 300)}`);
+});
+
+/* ------------------------- L-2: recursos distintos no se fusionan ------------------------- */
+
+test('L-2: /api/user-profiles y /api/order-items NO se fusionan en una operación falsa', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/user-profiles',
+      status: 200, mimeType: 'application/json', responseBody: '{"userId":1}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/order-items',
+      status: 200, mimeType: 'application/json', responseBody: '{"orderId":2}' }),
+  ]});
+  const ts = GENERATORS.typescript.gen(p)[0].content;
+  const fns = [...ts.matchAll(/export async function (\w+)/g)].map(m => m[1]);
+  assert.equal(fns.length, 2, `deben ser 2 funciones, no una fusionada: ${fns}`);
+  assert.ok(!/\/api\/\$\{/.test(ts), 'la ruta no puede quedar parametrizada como /api/${...}');
+  // y la consolidación legítima (mismo recurso, slugs distintos) sigue viva
+  const p2 = new Project({ name: 'T2', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/mangas/one-piece/reviews',
+      status: 200, mimeType: 'application/json', responseBody: '{"x":1}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/mangas/boku-no-hero/reviews',
+      status: 200, mimeType: 'application/json', responseBody: '{"x":2}' }),
+  ]});
+  const ts2 = GENERATORS.typescript.gen(p2)[0].content;
+  const fns2 = [...ts2.matchAll(/export async function (\w+)/g)].map(m => m[1]);
+  assert.equal(fns2.length, 1, `slugs bajo el MISMO recurso consolidan en 1: ${fns2}`);
+  assert.ok(/\/api\/mangas\/\$\{[^}]+\}\/reviews/.test(ts2), 'plantilla /api/mangas/{manga}/reviews');
+});
+
+/* ------------------------- L-6: query de variantes sin enviar claves vacías ------------------------- */
+
+test('L-6: defaults null omiten la clave de la query (no page= vacía)', async () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/x?order=new', query: { order: 'new' },
+      status: 200, mimeType: 'application/json', responseBody: '{"a":1}' }),
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/x?order=views&page=2', query: { order: 'views', page: '2' },
+      status: 200, mimeType: 'application/json', responseBody: '{"a":2}' }),
+  ]});
+  const js = GENERATORS.javascript.gen(p);
+  // el default de page es null (no ''), y el transporte salta claves null
+  assert.ok(/page = null/.test(js[0].content), 'default page = null en JS');
+  assert.ok(js[0].content.includes('if (v !== null && v !== undefined) url.searchParams.set'), 'transporte salta null');
+  // runtime: no debe enviar page= cuando vale null, y sí cuando se pasa
+  const { writeFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join('/tmp', 'rae-l6-'));
+  for (const f of js) writeFileSync(join(dir, f.name), f.content);
+  const mod = await import('file://' + join(dir, 'api_client.mjs'));
+  let url = '';
+  const fetchImpl = async (u) => { url = String(u); return { ok: true, status: 200,
+    headers: new Map([['content-type', 'application/json']]), text: async () => '{"a":1}' }; };
+  const client = mod.createApiClient({ baseUrl: 'http://x.dev', fetchImpl, retries: 0 });
+  await client.request('GET', '/api/x', null, { query: { order: 'new', page: null } });
+  assert.ok(!url.includes('page='), `no debe enviar page= vacía: ${url}`);
+  await client.request('GET', '/api/x', null, { query: { order: 'views', page: '9' } });
+  assert.ok(url.includes('page=9'), `el valor explícito sí viaja: ${url}`);
+  rmSync(dir, { recursive: true, force: true });
 });

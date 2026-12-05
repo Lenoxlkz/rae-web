@@ -24,7 +24,10 @@ export function safeName(text, fallback = 'item') {
 export class HttpCall {
   constructor(data = {}) {
     this.id = data.id || `c${Math.random().toString(36).slice(2, 9)}`;
-    this.method = (data.method || 'GET').toUpperCase();
+    // S-4: el method se fuerza a mayúsculas y se SANEA a [A-Z]: un HAR
+    // malicioso con '<img onerror=…' o entidades numéricas en el method no
+    // puede llegar al render (defensa en profundidad sobre el escape HTML).
+    this.method = String(data.method || 'GET').toUpperCase().match(/^[A-Z]+/)?.[0] || 'GET';
     this.url = data.url || '';
     this.status = data.status ?? null;
     this.headers = data.headers || {};            // {nombre: valor}

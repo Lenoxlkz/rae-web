@@ -23,6 +23,7 @@ const state = {
   activeFileIdx: 0,
   serverUrl: localStorage.getItem('rae-server') || '',
   sessionId: null,
+  captureToken: null,  // S-3: token de sesión; el WS interactivo lo exige
   pollTimer: null,    // auto-refresh de la captura mientras esté activa
   seenCallIds: new Set(),  // llamadas ya mostradas en el log (evita duplicados)
   engineMode: 'auto',      // 'auto' | 'interactive'
@@ -76,6 +77,7 @@ const I18N = {
     toast_imported: n => `Importadas ${n} llamadas. Ve a Curar.`,
     toast_parse_err: 'No se pudo interpretar la entrada. Revisa el formato.',
     toast_saved: 'Proyecto guardado.',
+    toast_save_err: 'No se pudo guardar el proyecto (¿almacenamiento lleno?). Libera espacio y prueba de nuevo.',
     toast_copied: 'Copiado al portapapeles.',
     toast_downloaded: 'Descarga iniciada.',
     toast_need_calls: 'Primero importa llamadas (paso 1).',
@@ -87,6 +89,8 @@ const I18N = {
     toast_cap_empty: 'La captura terminó sin llamadas. La web quizá no hace peticiones propias o bloquea el acceso.',
     toast_cap_blocked: 'Este sitio bloquea la captura con un muro anti-bot (Cloudflare). Ábrelo en tu navegador, pasa el challenge y copia las peticiones como cURL.',
     toast_cap_err: 'Fallo la captura. Revisa la URL del servidor y la consola.',
+    srv_unreachable: 'No se puede conectar con el servidor: ¿URL y puerto correctos? Comprueba la consola.',
+    toast_no_target: 'Pon la URL de la web que quieres capturar.',
     toast_lang: 'Idioma cambiado.',
     empty_calls: 'Todavía no hay llamadas. Importa un cURL o un HAR.',
     empty_saved: 'Sin proyectos guardados todavía.',
@@ -151,6 +155,7 @@ const I18N = {
     toast_imported: n => `Imported ${n} calls. Go to Curate.`,
     toast_parse_err: 'Could not parse the input. Check the format.',
     toast_saved: 'Project saved.',
+    toast_save_err: 'Could not save the project (storage full?). Free up space and try again.',
     toast_copied: 'Copied to clipboard.',
     toast_downloaded: 'Download started.',
     toast_need_calls: 'Import some calls first (step 1).',
@@ -162,6 +167,8 @@ const I18N = {
     toast_cap_empty: 'The capture finished with no calls. The site may not make its own requests, or it blocks access.',
     toast_cap_blocked: 'This site blocks captures with an anti-bot wall (Cloudflare). Open it in your browser, pass the challenge and copy the requests as cURL.',
     toast_cap_err: 'Capture failed. Check the server URL and console.',
+    srv_unreachable: 'Cannot connect to the server: are the URL and port right? Check the console.',
+    toast_no_target: 'Enter the URL of the site you want to capture.',
     toast_lang: 'Language switched.',
     empty_calls: 'No calls yet. Import a cURL or a HAR.',
     empty_saved: 'No saved projects yet.',
@@ -236,6 +243,8 @@ function nav(screen) {
   });
   $$('.bottom-bar [data-nav]').forEach(b => {
     b.classList.toggle('primary', b.dataset.nav === screen && screen === 'generate');
+    // U-2: siempre un indicador de la pantalla actual, no solo en Generar
+    b.classList.toggle('active', b.dataset.nav === screen);
   });
   if (screen === 'curate') renderCalls();
   if (screen === 'saved') renderSaved();
@@ -253,9 +262,14 @@ function importResult(res) {
     return;
   }
   for (const w of res.warnings || []) console.info('[rae]', w);
-  state.project.calls = state.project.calls.concat(res.calls);
+  // A-1: hidratar TODO a HttpCall en este único punto (cURL/HAR/servidor).
+  // Las llamadas del servidor llegan como objetos planos: sin hidratar,
+  // saveProject lanza "c.toJSON is not a function" y los generadores
+  // producen funciones "item"/"item_2".
+  const calls = res.calls.map(c => (c instanceof HttpCall ? c : new HttpCall(c)));
+  state.project.calls = state.project.calls.concat(calls);
   if (!state.project.name) {
-    try { state.project.name = new URL(res.calls[0].url).hostname; } catch { state.project.name = 'Mi API'; }
+    try { state.project.name = new URL(calls[0].url).hostname; } catch { state.project.name = 'Mi API'; }
   }
   $('#project-meta').hidden = false;
   $('#project-name').value = state.project.name;
@@ -291,9 +305,9 @@ function renderCalls() {
     item.innerHTML = `
       <div class="call-row">
         <div class="call-check">${c.selected ? '✓' : ''}</div>
-        <span class="method ${mClass}">${c.method}</span>
+        <span class="method ${mClass}">${escapeHtml(c.method)}</span>
         <span class="call-path">${escapeHtml(c.path)}</span>
-        <span class="call-status ${scClass}">${c.status ?? '?'}</span>
+        <span class="call-status ${scClass}">${escapeHtml(c.status ?? '?')}</span>
       </div>
       <div class="call-detail">
         <div class="kv"><b>URL</b><div style="font-family:var(--mono);font-size:.76rem;word-break:break-all">${escapeHtml(c.url)}</div></div>
@@ -308,17 +322,24 @@ function renderCalls() {
     // doble tap conserve el DOM y pueda abrir el detalle); doble tap abre detalle
     const row = item.querySelector('.call-row');
     let lastTap = 0;
+    let selBeforeTap = c.selected;
     row.addEventListener('click', (e) => {
       if (e.target.closest('.name-input')) return;
       const now = Date.now();
       if (now - lastTap < 350) {
-        // doble tap: abrir/cerrar detalle (la selección se alterna 2 veces = sin cambio neto)
+        // doble tap: abrir/cerrar detalle. U-5: se RESTAURA la selección
+        // previa al primer tap (antes alternaba 2 veces y un re-render a
+        // medias dejaba la llamada desmarcada sin querer).
+        c.selected = selBeforeTap;
+        item.classList.toggle('sel', c.selected);
+        item.querySelector('.call-check').textContent = c.selected ? '✓' : '';
         const d = item.querySelector('.call-detail');
         d.classList.toggle('open');
         lastTap = 0;
         return;
       }
       lastTap = now;
+      selBeforeTap = c.selected;
       c.selected = !c.selected;
       item.classList.toggle('sel', c.selected);
       item.querySelector('.call-check').textContent = c.selected ? '✓' : '';
@@ -347,6 +368,8 @@ function escapeAttr(s) { return escapeHtml(s); }
 function renderLangChips() {
   const box = $('#lang-chips');
   box.innerHTML = '';
+  // U-6: sin elección previa, Python queda marcado desde el principio
+  if (!state.currentLangId) state.currentLangId = 'python';
   for (const g of Object.values(GENERATORS)) {
     const chip = document.createElement('button');
     chip.className = 'chip' + (state.currentLangId === g.id ? ' active' : '');
@@ -432,17 +455,29 @@ function loadProjects() {
   try { return JSON.parse(localStorage.getItem(LS_KEY) || '[]'); } catch { return []; }
 }
 function saveProjects(list) {
-  localStorage.setItem(LS_KEY, JSON.stringify(list));
+  // L-9: QuotaExceededError (storage lleno / modo privado) sin capturar
+  // perdía el proyecto en silencio; ahora se avisa y se devuelve false.
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(list));
+    return true;
+  } catch (e) {
+    console.error('[rae] no se pudo guardar en localStorage:', e);
+    toast(t('toast_save_err'), 'err');
+    return false;
+  }
 }
 
 function saveProject() {
   if (!state.project.calls.length) { toast(t('toast_need_calls'), 'err'); return; }
   state.project.name = $('#project-name').value || state.project.name || 'Mi API';
+  // U-9: baseUrl calculado al guardar para distinguir proyectos con el
+  // mismo nombre (antes la línea de info en Guardados quedaba vacía)
+  if (!state.project.baseUrl) state.project.baseUrl = state.project.guessBaseUrl();
   const list = loadProjects();
   const idx = list.findIndex(p => p.id === state.project.id);
   const data = state.project.toJSON();
   if (idx >= 0) list[idx] = data; else list.push(data);
-  saveProjects(list);
+  if (!saveProjects(list)) return;   // L-9: sin guardar, no seguir como éxito
   toast(t('toast_saved'), 'ok');
 }
 
@@ -460,7 +495,7 @@ function renderSaved() {
     el.innerHTML = `
       <div class="meta">
         <div class="name">${escapeHtml(p.name)}</div>
-        <div class="info">${escapeHtml(p.baseUrl || '')} · ${p.calls?.length || 0} ${t('saved_calls')} · ${new Date(p.createdAt).toLocaleString()}</div>
+        <div class="info">${escapeHtml(p.baseUrl || '')} · ${escapeHtml(p.calls?.length || 0)} ${t('saved_calls')} · ${new Date(p.createdAt).toLocaleString()}</div>
       </div>
       <button class="btn small open-btn">${state.lang === 'es' ? 'Abrir' : 'Open'}</button>
       <button class="btn small danger del-btn">✕</button>`;
@@ -489,7 +524,8 @@ async function startCapture() {
   if (!server) { toast(t('toast_no_server'), 'err'); return; }
   localStorage.setItem('rae-server', server);
   state.serverUrl = server;
-  if (!target) { toast(t('toast_cap_err'), 'err'); return; }
+  // U-10: mensaje específico si falta el objetivo (antes sonaba a error del servidor)
+  if (!target) { toast(t('toast_no_target'), 'err'); return; }
   stopAutoRefresh();
   closeBrowserView();
   state.seenCallIds = new Set();
@@ -517,6 +553,7 @@ async function startCapture() {
       logLine('sys', t('session_busy'));
       if (detail.session_id) {
         state.sessionId = detail.session_id;
+        state.captureToken = null;   // el 409 no expone el token (S-3)
         if (detail.interactive || detail.engine === 'interactive') {
           openBrowserView(server, detail.page_url || target);
         }
@@ -531,6 +568,7 @@ async function startCapture() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.sessionId = data.session_id;
+    state.captureToken = data.token || null;   // S-3: secreto para el WS
     setCapStatus('live');
     logLine('sys', `${state.sessionId} → ${target}${interactive ? ' · interactivo' : ''}`);
     if (interactive) openBrowserView(server, target);
@@ -551,6 +589,7 @@ async function waitServerAwake(server) {
   logLine('sys', t('waking_req'));
   logLine('sys', t('waking_srv'));
   let attempt = 0;
+  let connFails = 0;          // U-1: fallos de CONEXIÓN seguidos (URL rota/puerto cerrado)
   const t0 = Date.now();
   while (Date.now() - t0 < 180000) {          // máx 3 minutos
     try {
@@ -563,9 +602,16 @@ async function waitServerAwake(server) {
           return true;
         }
       }
-    } catch { /* dormido: seguir reintentando */ }
+      connFails = 0;           // el servidor RESPONDE (aunque no ok): está despierto/arrancando
+    } catch { connFails++; }   // U-1: fetch lanzado = no hay servidor ahí
     attempt++;
     if (attempt % 2 === 0) logLine('sys', `${t('waking_srv')} (${Math.round((Date.now() - t0) / 1000)}s)`);
+    if (connFails >= 3) {      // U-1: 3 rechazos de conexión (~9 s) = URL incorrecta, no dormido
+      logLine('err', t('srv_unreachable'));
+      toast(t('srv_unreachable'), 'err');
+      setCapStatus('error');
+      return false;
+    }
     await new Promise(r => setTimeout(r, 3000));   // reintento cada 3 s
   }
   toast(t('toast_cap_err'), 'err');
@@ -708,7 +754,9 @@ function connectBrowserWs() {
   const canvas = $('#bv-canvas');
   const ctx = canvas.getContext('2d');
   const proto = server.startsWith('https') ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}`);
+  // S-3: el WS exige el token de sesión devuelto por /start
+  const tokenQs = state.captureToken ? `?token=${encodeURIComponent(state.captureToken)}` : '';
+  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}${tokenQs}`);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
   state.wsAlive = false;

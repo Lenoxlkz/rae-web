@@ -46,7 +46,7 @@
 
       <!-- pestaña cURL -->
       <div class="tab-panel" data-panel="curl">
-        <label class="field" data-i18n="curl_label">Comando cURL (copiar como cURL desde DevTools)</label>
+        <label class="field" for="curl-input" data-i18n="curl_label">Comando cURL (copiar como cURL desde DevTools)</label>
         <textarea id="curl-input" spellcheck="false" placeholder="curl 'https://api.ejemplo.com/v1/datos?limite=10' -H 'Authorization: Bearer ...'"></textarea>
         <div class="btn-row">
           <button class="btn primary" id="btn-parse-curl" data-i18n="btn_import">Importar</button>
@@ -56,7 +56,7 @@
 
       <!-- pestaña HAR -->
       <div class="tab-panel" data-panel="har" hidden>
-        <label class="field" data-i18n="har_label">Archivo HAR (JSON exportado del navegador)</label>
+        <label class="field" for="har-file" data-i18n="har_label">Archivo HAR (JSON exportado del navegador)</label>
         <input type="file" id="har-file" accept=".har,.json,application/json">
         <div class="btn-row">
           <button class="btn" id="btn-load-har" data-i18n="btn_load_har">Cargar HAR</button>
@@ -70,9 +70,9 @@
 
       <!-- pestaña captura en vivo (servidor opcional) -->
       <div class="tab-panel" data-panel="capture" hidden>
-        <label class="field" data-i18n="cap_label">URL del servidor de captura (opcional, despliegue propio)</label>
+        <label class="field" for="server-url" data-i18n="cap_label">URL del servidor de captura (opcional, despliegue propio)</label>
         <input type="url" id="server-url" placeholder="https://mi-servidor.example.com">
-        <label class="field" data-i18n="cap_url_label">Web a capturar</label>
+        <label class="field" for="capture-url" data-i18n="cap_url_label">Web a capturar</label>
         <input type="url" id="capture-url" placeholder="https://la-web-que-quieras.com">
         <div class="btn-row">
           <button class="btn primary" id="btn-start-capture" data-i18n="btn_capture">Iniciar captura</button>
@@ -118,7 +118,7 @@
           <div class="step-hint" data-i18n="proj_hint">Nombre y origen del tráfico</div>
         </div>
       </div>
-      <label class="field" data-i18n="proj_name">Nombre del proyecto</label>
+      <label class="field" for="project-name" data-i18n="proj_name">Nombre del proyecto</label>
       <input type="text" id="project-name" placeholder="Mi API">
       <div class="btn-row">
         <button class="btn" id="btn-save-project" data-i18n="btn_save">Guardar proyecto</button>
@@ -141,7 +141,7 @@
       </div>
 
       <div class="filter-row">
-        <input type="text" id="call-filter" data-i18n-ph="cur_filter_ph" placeholder="Filtrar por texto…">
+        <input type="text" id="call-filter" data-i18n-ph="cur_filter_ph" placeholder="Filtrar por texto…" aria-label="Filtrar llamadas por texto">
         <button class="btn small" id="btn-select-all" data-i18n="btn_all">Todas</button>
         <button class="btn small" id="btn-select-none" data-i18n="btn_none">Ninguna</button>
         <button class="btn small" id="btn-select-api" data-i18n="btn_api_only">Solo API</button>
@@ -165,7 +165,7 @@
         </div>
       </div>
 
-      <label class="field" data-i18n="gen_lang">Lenguaje de salida</label>
+      <label class="field" for="lang-chips" data-i18n="gen_lang">Lenguaje de salida</label>
       <div class="chips" id="lang-chips"></div>
 
       <div class="btn-row">
