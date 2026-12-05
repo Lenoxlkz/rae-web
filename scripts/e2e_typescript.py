@@ -66,8 +66,9 @@ def main():
     n_fns = code.count("export async function")
     decl = set(re.findall(r"export (?:interface|type) (\w+Response)", code))
     refs = set(re.findall(r"Promise<(\w+Response)>", code))
-    check("1b. BLOQUEANTE: 18 operaciones y TODAS las interfaces declaradas (refs ⊆ decl)",
-          n_fns == 18 and refs <= decl and "GetApiMangasReactionsByMangaResponse" in decl,
+    check("1b. BLOQUEANTE: TODAS las interfaces declaradas (refs ⊆ decl) y Nova fusionada (R5)",
+          n_fns == 12 and refs <= decl and "GetApiMangasReactionsByMangaResponse" in decl
+          and "getApiMangasNovaReactions" not in code and "__either" in code,
           f"fx={n_fns} decl={len(decl)} refs={len(refs)}")
     check("1c. cuerpo {} → Record<string, unknown> + SHAPE __empty_object",
           "Record<string, unknown>" in code and '"__empty_object"' in code)
@@ -94,7 +95,7 @@ def main():
         "out.push(['setBaseUrl-cambio-posterior', g2 && Array.isArray(g2.data)]);\n"
         "const api = createApiClient({ baseUrl: 'http://127.0.0.1:8901' });\n"
         "const c1 = await api.getApiMangas({ order: 'new', perPage: '12' });\n"
-        "const c2 = await api.getApiMangasNova({ lang: 'es' });\n"
+        "const c2 = await api.getApiMangasByManga({ manga: 'nova' });\n"
         "out.push(['client.metodos-operaciones', c1 && c2 && Array.isArray(c1.data)]);\n"
         "const rx = await getApiMangasReactionsByManga({ manga: 'one-piece' });\n"
         "out.push(['cuerpo-vacio-ok', rx !== null && typeof rx === 'object']);\n"
@@ -109,7 +110,7 @@ def main():
     bad = [l[4:].strip() for l in r.stdout.splitlines() if l.startswith("BAD")]
     check("3. setBaseUrl() funciona antes de la primera llamada", "setBaseUrl-antes-de-llamar" in ok_names, (r.stdout or r.stderr)[:200])
     check("4. setBaseUrl() re-leído en cada llamada (cliente lazy)", "setBaseUrl-cambio-posterior" in ok_names, "; ".join(bad))
-    check("5. createApiClient().getApiMangas / getApiMangasNova (ops como métodos)", "client.metodos-operaciones" in ok_names)
+    check("5. createApiClient().getApiMangas / ByManga({manga:'nova'}) fusionada (ops como métodos)", "client.metodos-operaciones" in ok_names)
     check("6. BLOQUEANTE: op con cuerpo {} valida y devuelve objeto", "cuerpo-vacio-ok" in ok_names and "cuerpo-vacio-metodo" in ok_names)
 
     # 3b. servidores trampa: timeout de lectura, retries, protocolos

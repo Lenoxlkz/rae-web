@@ -150,7 +150,7 @@ const VALUE_BEARING = new Set(['genre', 'genres', 'lang', 'language', 'locale',
 const NON_RESOURCE = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest',
   'public', 'private', 'internal', 'admin', 'app', 'svc', 'service', 'gateway']);
 
-function pathParams(call) {
+export function pathParams(call) {
   try {
     const segs = new URL(call.url).pathname.split('/');
     const out = [];
@@ -200,7 +200,7 @@ function authSummary(call) {
 }
 
 /** Detecta tipos JSON (body como dict si es JSON). */
-function tryParseJson(text) {
+export function tryParseJson(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
   try { return JSON.parse(text); } catch { return null; }
 }
@@ -218,7 +218,7 @@ function qsLiteral(call) {
 }
 
 /** ¿La llamada observó una respuesta sin cuerpo? */
-function isNoBodyStatus(call) {
+export function isNoBodyStatus(call) {
   return [204, 205, 304].includes(Number(call.status));
 }
 
@@ -485,6 +485,19 @@ export function genJavaScript(project) {
   L.push('  }');
   L.push('  if (typeof shape === "string") {');
   L.push('    if (typeof value !== shape) issues.push(`${path}: esperaba ${shape}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__either" in shape) {');
+  L.push('    // unión: basta con que UNA alternativa valide sin errores');
+  L.push('    const alts = shape.__either.map((alt) => { const i = []; validate(value, alt, path, i); return i; });');
+  L.push('    if (!alts.some((i) => i.length === 0)) issues.push(`${path}: no coincide con ninguna forma observada (${alts.map((i) => i[0]).join(" | ")})`);');
+  L.push('    return;');
+  L.push('  }');
+
+  L.push('  if ("__either" in shape) {');
+  L.push('    // unión: basta con que UNA alternativa valide sin errores');
+  L.push('    const alts = shape.__either.map((alt) => { const i = []; validate(value, alt, path, i); return i; });');
+  L.push('    if (!alts.some((i) => i.length === 0)) issues.push(`${path}: no coincide con ninguna forma observada (${alts.map((i) => i[0]).join(" | ")})`);');
   L.push('    return;');
   L.push('  }');
   L.push('  if ("__opt" in shape) {');
@@ -1018,7 +1031,7 @@ function routeTemplate(call, ctx) {
  * comparten operación (getApiMangas…getApiMangas21) se consolidan en UNA
  * función con la unión de parámetros y la forma de respuesta mergeada.
  */
-function operations(calls) {
+export function operations(calls) {
   const ctx = fixedSegments(calls);
   const ops = new Map();
   for (const c of calls) {
@@ -1026,7 +1039,118 @@ function operations(calls) {
     if (!ops.has(key)) ops.set(key, []);
     ops.get(key).push(c);
   }
-  return [...ops.entries()].map(([key, group]) => ({ key, group }));
+  return mergeLiteralOps([...ops.entries()].map(([key, group]) => ({ key, group })), calls);
+}
+
+/**
+ * Fusión de plantillas literal→parametrizada: /api/mangas/nova/reviews se
+ * capturó como plantilla aparte porque "nova" calza como slug, pero es LA
+ * MISMA operación que /api/mangas/{manga}/reviews con manga="nova".
+ *
+ * Reglas (conservadoras, para no fusionar rutas distintas por accidente):
+ *  - la literal coincide con la parametrizada sustituyendo el valor del
+ *    marcador en la misma posición;
+ *  - ese valor NO aparece como valor del marcador en ninguna otra llamada
+ *    de la parametrizada (si aparece, ya estaría consolidada ahí);
+ *  - ambas formas de respuesta son compatibles: igual estructura o la
+ *    literal es un subconjunto (más laxo: sus __opt son unknown/null).
+ *  - la fusión solo aplica a GET/HEAD (lecturas): las escrituras contra
+ *    rutas literales se conservan separadas.
+ * Las formas se unen con mergeShapes, así un campo observado como array
+ * en una y objeto en otra queda __either (p. ej. reactions).
+ */
+function mergeLiteralOps(entries, calls) {
+  // plantillas con marcadores {x} y sus grupos
+  const param = entries.filter(e => /\{.+\}/.test(e.key));
+  const literal = entries.filter(e => !/\{.+\}/.test(e.key));
+  const used = new Set(); // entradas literales ya fusionadas
+  const out = [...entries];
+  for (const pl of param) {
+    const [method, tpl] = pl.key.split(' ');
+    if (method !== 'GET' && method !== 'HEAD') continue;
+    const segs = tpl.split('/');
+    // para cada literal del mismo método: ¿coincide sustituyendo el marcador?
+    for (const li of literal) {
+      if (used.has(li)) continue;
+      const [lm, ltpl] = li.key.split(' ');
+      if (lm !== method) continue;
+      const lsegs = ltpl.split('/');
+      if (lsegs.length !== segs.length) continue;
+      const diffAt = [];
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i] === lsegs[i]) continue;
+        if (/^\{.+\}$/.test(segs[i])) diffAt.push(i);
+        else { diffAt.length = 0; break; } // difiere en algo que no es marcador
+      }
+      if (diffAt.length !== 1) continue; // 0 = misma plantilla; >1 = ambiguo
+      const markerSeg = segs[diffAt[0]];
+      const markerName = markerSeg.slice(1, -1);
+      const literalValue = lsegs[diffAt[0]];
+      // el valor literal no debe ser valor del marcador en las demás llamadas
+      const isOtherValue = pl.group.some(c => {
+        const pp = pathParams(c);
+        return pp.some(p => p.name === markerName && p.value === literalValue);
+      });
+      if (isOtherValue) continue;
+      // compatibilidad de formas (solo si ambas tienen respuesta JSON)
+      const hasJson = c => (c.mimeType || '').includes('json') && !isNoBodyStatus(c);
+      const pJson = pl.group.filter(hasJson);
+      const lJson = li.group.filter(hasJson);
+      if (pJson.length && lJson.length) {
+        const ps = mergeShapesStrict(pJson.map(c => shapeOfStrict(tryParseJson(c.responseBody) ?? {})));
+        const ls = mergeShapesStrict(lJson.map(c => shapeOfStrict(tryParseJson(c.responseBody) ?? {})));
+        if (!shapesCompatible(ps, ls)) continue;
+      }
+      // fusionar: las llamadas de la literal pasan al grupo parametrizado
+      used.add(li);
+      pl.group.push(...li.group);
+      const idx = out.indexOf(li);
+      if (idx >= 0) out.splice(idx, 1);
+    }
+  }
+  return out;
+}
+
+/** ¿Puede la forma A absorber la forma B sin romper el contrato? */
+export function shapesCompatible(A, B) {
+  if (A === null || A === undefined) return true; // sin contrato: nada que romper
+  if (B === null || B === undefined) return true;
+  const obj = sh => sh !== null && typeof sh === 'object' && !Array.isArray(sh);
+  const prim = sh => typeof sh === 'string' || Array.isArray(sh);
+  // uniones primero (pueden contener cualquier cosa)
+  if (obj(A) && '__either' in A) return A.__either.some(x => shapesCompatible(x, B));
+  if (obj(B) && '__either' in B) return B.__either.some(x => shapesCompatible(A, x));
+  // opcionales: el interior decide; unknown (__opt:null) absorbe todo
+  if (obj(A) && '__opt' in A) {
+    if (obj(B) && '__opt' in B) return A.__opt === null || B.__opt === null ? true : shapesCompatible(A.__opt, B.__opt);
+    return A.__opt === null ? true : shapesCompatible(A.__opt, B);
+  }
+  if (obj(B) && '__opt' in B) return B.__opt === null ? true : shapesCompatible(A, B.__opt);
+  // primitivos y uniones de primitivos
+  if (prim(A) && prim(B)) {
+    if (typeof A === 'string' && typeof B === 'string') return A === B;
+    const as = Array.isArray(A) ? A : [A];
+    const bs = Array.isArray(B) ? B : [B];
+    return bs.every(b => as.includes(b)) || as.every(a => bs.includes(a));
+  }
+  if (prim(A) !== prim(B)) return false; // primitivo vs estructura
+  // estructuras
+  if ('__array' in A || '__array' in B) {
+    const aArr = '__array' in A, bArr = '__array' in B;
+    if (aArr && bArr) return shapesCompatible(A.__array, B.__array);
+    // array-de-unknown vs objeto: el merge los unirá como __either
+    // ([array, objeto]) — caso real: reactions llega [] y {r3: 5}
+    if (aArr && A.__array === null && obj(B)) return true;
+    if (bArr && B.__array === null && obj(A)) return true;
+    return false;
+  }
+  if ('__empty_object' in A || '__empty_object' in B) return true;
+  if (typeof A !== 'object' || typeof B !== 'object') return false;
+  for (const [k, v] of Object.entries(B)) {
+    if (!(k in A)) continue; // campos extra: el validador los acepta
+    if (!shapesCompatible(A[k], v)) return false;
+  }
+  return true;
 }
 
 /**
@@ -1077,9 +1201,12 @@ function mergeShapes(shapes) {
       if (always && !anyNull) out[k] = merged;
       else out[k] = { __opt: merged, __nullable: anyNull };
     } else {
-      // mixto (p. ej. string en una variante, objeto en otra): opcional
-      // unknown — misma representación que "solo se observó null".
-      out[k] = { __opt: null, __nullable: true };
+      // mixto (p. ej. array en una variante, objeto en otra): unión __either
+      // con cada forma observada — antes se degradaba a unknown y perdía
+      // información. Con UNA sola forma se conserva tal cual.
+      const uniq = [];
+      for (const p of parts) if (!uniq.some(q => JSON.stringify(q) === JSON.stringify(p))) uniq.push(p);
+      out[k] = uniq.length === 1 ? uniq[0] : { __either: uniq };
     }
   }
   return out;
@@ -1096,6 +1223,14 @@ function typeFromShape(sh, depth = 0) {
   if ('__array' in sh) {
     const inner = typeFromShape(sh.__array, depth + 1);
     return inner === 'unknown' ? 'unknown[]' : `${inner}[]`;
+  }
+  if ('__either' in sh) {
+    // unión observada: una de las alternativas (p. ej. [] | { r3: number })
+    const parts = sh.__either.map(x => typeFromShape(x, depth + 1));
+    if (parts.length === 1) return parts[0];
+    // __empty_object → Record<string, unknown> para que la unión sea usable
+    const norm = [...new Set(parts.map(x => x === 'Record<string, never>' ? 'Record<string, unknown>' : x))];
+    return norm.join(' | ');
   }
   if ('__opt' in sh) {
     let base = typeFromShape(sh.__opt, depth + 1);
@@ -1123,7 +1258,7 @@ const EMPTY_OBJECT = '__empty_object';
  * null para un valor que existe, y toda operación con respuesta JSON tiene
  * interfaz declarada (fix del bloqueante: 8 errores tsc con cuerpos {}).
  */
-function shapeOfStrict(v, depth = 0) {
+export function shapeOfStrict(v, depth = 0) {
   if (v === null) return null;
   if (typeof v === 'string') return 'string';
   if (typeof v === 'number') return 'number';
@@ -1149,7 +1284,7 @@ function shapeOfStrict(v, depth = 0) {
  * Como mergeShapes pero sin degradar a null: los objetos vacíos y arrays
  * vacíos participan en el merge como {__empty_object} / {__array: null}.
  */
-function mergeShapesStrict(shapes) {
+export function mergeShapesStrict(shapes) {
   const norm = shapes.map(sh => (sh && typeof sh === 'object' && !Array.isArray(sh) && EMPTY_OBJECT in sh) ? {} : sh);
   const merged = mergeShapes(norm);
   if (merged !== null && Object.keys(merged).length > 0) return merged;
@@ -1171,6 +1306,15 @@ function typeFromShapeV2(sh, depth = 0) {
   if (typeof sh === 'string') return sh;
   if (Array.isArray(sh)) return sh.map(x => typeFromShapeV2(x, depth + 1)).join(' | ');
   if (EMPTY_OBJECT in sh) return 'Record<string, unknown>';
+  if ('__either' in sh) {
+    // unión observada: una de las alternativas (p. ej. [] | { r3: number });
+    // __empty_object → Record<string, unknown> para que la unión sea usable
+    const parts = [...new Set(sh.__either.map(x => {
+      const t = typeFromShapeV2(x, depth + 1);
+      return t === 'Record<string, never>' ? 'Record<string, unknown>' : t;
+    }))];
+    return parts.length === 1 ? parts[0] : parts.join(' | ');
+  }
   if ('__array' in sh) {
     const inner = typeFromShapeV2(sh.__array, depth + 1);
     return inner === 'unknown' ? 'unknown[]' : `${inner}[]`;
@@ -1371,10 +1515,10 @@ export function genTypeScript(project) {
   L.push('}');
   L.push('');
   // ---- esquemas ----
-  L.push('/** Esquema de forma: {__array} = array, {__opt} = opcional, {__empty_object} = objeto sin claves observadas. */');
+  L.push('/** Esquema de forma: {__array} = array, {__opt} = opcional, {__empty_object} = objeto sin claves observadas, {__either} = unión (basta que una alternativa valide). */');
   L.push('export type Shape = null | "string" | "number" | "boolean" | string[]');
   L.push('  | { __array: Shape } | { __opt: Shape; __nullable?: boolean }');
-  L.push('  | { __empty_object: true } | { [k: string]: Shape };');
+  L.push('  | { __empty_object: true } | { __either: Shape[] } | { [k: string]: Shape };');
   L.push('');
   L.push('/**');
   L.push(' * Valida la respuesta contra la forma observada mergeada. Tolerante por');
@@ -1391,6 +1535,12 @@ export function genTypeScript(project) {
   L.push('  }');
   L.push('  if (typeof shape === "string") {');
   L.push('    if (typeof value !== shape) issues.push(`${path}: esperaba ${shape}, llegó ${value === null ? "null" : typeof value}`);');
+  L.push('    return;');
+  L.push('  }');
+  L.push('  if ("__either" in shape) {');
+  L.push('    // unión: basta con que UNA alternativa valide sin errores');
+  L.push('    const alts = (shape as { __either: Shape[] }).__either.map((alt: Shape) => { const i: string[] = []; validate(value, alt, path, i); return i; });');
+  L.push('    if (!alts.some((i: string[]) => i.length === 0)) issues.push(`${path}: no coincide con ninguna forma observada (${alts.map((i: string[]) => i[0]).join(" | ")})`);');
   L.push('    return;');
   L.push('  }');
   L.push('  if ("__opt" in shape) {');
@@ -1743,11 +1893,33 @@ function genTsDemo(opMeta, host) {
     const ca = k => camel(am.get(k));
     const parts = [];
     for (const k of qk) parts.push(`${ca(k)}: ${JSON.stringify(s(c.query[k]))}`);
-    for (const p of pp) parts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
     if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
-    const call = parts.length ? `${m.fn}({ ${parts.join(', ')} })` : `${m.fn}()`;
     const write = !['GET', 'HEAD'].includes(c.method);
-    L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
+    // fusión literal→paramétrica: cada valor observado del primer marcador
+    // de ruta genera SU entrada en el smoke test (p. ej. {manga} por un lado
+    // y "nova" por otro), para cubrir todas las variantes capturadas.
+    // OJO: el valor se extrae por POSICIÓN de segmento (como routeTemplate),
+    // no con pathParams: "nova" no calza como slug (sin guiones) y las
+    // llamadas fusionadas desde plantillas literales no lo traerían.
+    const markerVals = [];
+    if (pp.length) {
+      const seen = new Set();
+      const markerIdx = pp[0].idx;
+      for (const g of m.group) {
+        const seg = urlPath(g).split('/')[markerIdx];
+        const val = seg ? decodeURIComponent(seg) : null;
+        if (val && !seen.has(val)) { seen.add(val); markerVals.push(val); }
+      }
+    }
+    const variants = markerVals.length ? markerVals : [null];
+    for (const val of variants) {
+      const vparts = [...parts];
+      if (pp.length) vparts.push(`${ca(pp[0].name)}: ${JSON.stringify(val)}`);
+      for (const p of pp.slice(1)) vparts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
+      const call = vparts.length ? `${m.fn}({ ${vparts.join(', ')} })` : `${m.fn}()`;
+      const label = pp.length && val ? `${m.key.replace(`{${pp[0].name}}`, String(val))}` : m.key;
+      L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(label)}, write: ${write}, invoke: () => ${call} },`);
+    }
   }
   L.push('  ];');
   L.push('  const writes = endpoints.filter((e) => e.write);');
@@ -2441,6 +2613,14 @@ export function genReadme(project, langId) {
     L.push('4. En CI, usa `--strict-unknown` para convertir esos WARN en FAIL.');
     L.push('');
     L.push('El typecheck solo confirma que compila; `check_fixture` confirma que el contrato coincide con respuestas reales.');
+    L.push('');
+    L.push('## Entorno y base URL');
+    L.push('');
+    const host0 = calls.length ? urlHost(calls[0]) : 'https://example.com';
+    L.push(`El cliente apunta POR DEFECTO a **producción** (\`${host0}\`): toda llamada a las funciones exportadas, sin configurar nada, va al sitio real.`);
+    L.push('');
+    L.push('- Para staging/desarrollo: `RAE_BASE_URL=https://tu-staging npm run demo` — el demo la lee y redirige todas las llamadas sin tocar código.');
+    L.push('- En código propio: `setBaseUrl("https://tu-staging")` antes de la primera llamada, o `createApiClient({ baseUrl: "https://tu-staging" })` para instancias independientes.');
     L.push('');
     L.push('## Pruebas y entornos');
     L.push('');

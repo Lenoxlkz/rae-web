@@ -986,3 +986,104 @@ test('R4-3: README generado documenta unknown, check_fixture y checklist staging
   const py = genReadme(p, 'python')[0].content;
   assert.ok(!py.includes('## Campos `unknown`'), 'python: sin la sección (no aplica)');
 });
+
+/* -------- Revisión 5 (zip_corregido_v2): fusión nova→ByManga, __either, README base URL -------- */
+
+test('R5-1: plantilla literal con slug-sin-guiones se fusiona con la paramétrica (nova)', async () => {
+  const { operations } = await import(`file://${join(CORE, 'codegen.js')}`);
+  const mk = (manga) => new HttpCall({
+    method: 'GET',
+    url: `https://tmo.dev/api/mangas/${manga}/reviews`,
+    status: 200, mimeType: 'application/json',
+    responseBody: manga === 'nova'
+      ? JSON.stringify({ count: 2, average: 4.5, data: [] })
+      : JSON.stringify({ count: 2, average: 4.5, mine: null, data: [] }),
+  });
+  const calls = [mk('one-piece'), mk('one-piece'), mk('nova'), mk('nova')];
+  const ops = operations(calls);
+  assert.equal(ops.length, 1, `una sola operación, no ${ops.length}`);
+  assert.equal(ops[0].key, 'GET /api/mangas/{manga}/reviews');
+  assert.equal(ops[0].group.length, 4, 'las 4 llamadas en el grupo fusionado');
+});
+
+test('R5-2: shapes incompatibles NO se fusionan (contrato distinto = API distinta)', async () => {
+  const { operations } = await import(`file://${join(CORE, 'codegen.js')}`);
+  const mk = (manga, body) => new HttpCall({
+    method: 'GET', url: `https://tmo.dev/api/x/${manga}`,
+    status: 200, mimeType: 'application/json', responseBody: JSON.stringify(body),
+  });
+  const calls = [
+    mk('one-piece', { data: [{ slug: 'a' }] }),
+    mk('one-piece', { data: [{ slug: 'a' }] }),
+    mk('nova', { data: { slug: 'a', extra: 1 } }), // objeto vs array: incompatible
+    mk('nova', { data: { slug: 'a', extra: 1 } }),
+  ];
+  const ops = operations(calls);
+  assert.equal(ops.length, 2, `data array vs objeto tipado NO debe fusionar (ops=${ops.length})`);
+});
+
+test('R5-3: __either en SHAPE + tipo unknown[] | Record + validador del cliente', async () => {
+  const mk = (manga, reactions) => new HttpCall({
+    method: 'GET', url: `https://tmo.dev/api/mangas/${manga}/reactions`,
+    status: 200, mimeType: 'application/json',
+    responseBody: JSON.stringify({ reactions, my: [] }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('one-piece', []), mk('one-piece', []), mk('nova', { r3: 5 }), mk('nova', { r3: 5 })] });
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  assert.ok(api.includes('"__either":[{"__array":null},{"r3":"number"}]'), 'SHAPE con __either');
+  assert.ok(/"reactions"\??: unknown\[\] \| \{/.test(api), 'tipo unión unknown[] | {r3:number}');
+  // runtime: el validador del cliente acepta ambas formas y rechaza otras
+  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+  const dir = mkdtempSync(join('/tmp', 'rae-r5-'));
+  for (const f of files.filter(f => f.name.endsWith('.ts'))) writeFileSync(join(dir, f.name), f.content);
+  const out = await new Promise((resolve) => {
+    const cp = import('node:child_process').then(cp => {
+      const tsc = '/tmp/tstypes/node_modules/.bin/tsc';
+      const r1 = cp.spawnSync(tsc, [join(dir, 'api_client.ts'), '--outDir', join(dir, 'dist'),
+        '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+        '--lib', 'ES2022,DOM', '--types', 'node',
+        '--typeRoots', '/tmp/tstypes/node_modules/@types'], { encoding: 'utf-8' });
+      if (r1.status !== 0) { resolve('TSC_FAIL: ' + r1.stdout); return; }
+      const runner = `
+import { validate, SHAPE_GetApiMangasReactionsByMangaResponse } from './api_client.js';
+const issues = [];
+validate({ reactions: [], my: [] }, SHAPE_GetApiMangasReactionsByMangaResponse, '$', issues);
+validate({ reactions: { r3: 5 }, my: [] }, SHAPE_GetApiMangasReactionsByMangaResponse, '$', issues);
+console.log('ambas:' + (issues.length === 0 ? 'OK' : 'FAIL'));
+const bad = [];
+validate({ reactions: 'texto', my: [] }, SHAPE_GetApiMangasReactionsByMangaResponse, '$', bad);
+console.log('invalida:' + (bad.length > 0 ? 'OK' : 'FAIL'));
+`;
+      writeFileSync(join(dir, 'dist', 'runner.mjs'), runner);
+      const r2 = cp.spawnSync('node', [join(dir, 'dist', 'runner.mjs')], { encoding: 'utf-8', cwd: join(dir, 'dist') });
+      resolve(r2.stdout || r2.stderr);
+    });
+  });
+  assert.ok(String(out).includes('ambas:OK'), 'array y objeto validan: ' + out);
+  assert.ok(String(out).includes('invalida:OK'), 'string rechazado: ' + out);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R5-4: demo emite una llamada por valor observado del marcador (incluida nova)', () => {
+  const mk = (manga) => new HttpCall({
+    method: 'GET', url: `https://tmo.dev/api/mangas/${manga}`,
+    status: 200, mimeType: 'application/json',
+    responseBody: JSON.stringify({ data: { slug: manga, title: 'T', lang: 'es', synopsis: 's', cover: 'c', type: 'manga', status: 'ongoing', views: 1, source: 'src', total_chapters: 1, last_updated: 'd', adult: false, genres: [], available_langs: [], chapters: [] } }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('one-piece'), mk('one-piece'), mk('nova'), mk('nova')] });
+  const demo = GENERATORS.typescript.gen(p).find(f => f.name === 'demo.ts').content;
+  assert.ok(demo.includes('getApiMangasByManga({ manga: "nova" })'), 'demo llama la ByManga con manga="nova"');
+  assert.ok(demo.includes('getApiMangasByManga({ manga: "one-piece" })'), 'demo también con el slug observado');
+  assert.ok(!demo.includes('getApiMangasNova'), 'sin función Nova separada');
+});
+
+test('R5-5: README documenta producción por defecto + RAE_BASE_URL', () => {
+  const mk = () => new HttpCall({ method: 'GET', url: 'https://tmo.dev/api/x', status: 200, mimeType: 'application/json', responseBody: '{}' });
+  const p = new Project({ name: 'T', calls: [mk()] });
+  const r = genReadme(p, 'typescript')[0].content;
+  assert.ok(r.includes('## Entorno y base URL'), 'sección entorno');
+  assert.ok(r.includes('**producción** (`https://tmo.dev`)'), 'host de producción visible');
+  assert.ok(r.includes('RAE_BASE_URL'), 'documenta RAE_BASE_URL');
+  assert.ok(r.includes('setBaseUrl'), 'documenta setBaseUrl');
+});
