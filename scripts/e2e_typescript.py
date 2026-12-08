@@ -67,7 +67,7 @@ def main():
     decl = set(re.findall(r"export (?:interface|type) (\w+Response)", code))
     refs = set(re.findall(r"Promise<(\w+Response)>", code))
     check("1b. BLOQUEANTE: TODAS las interfaces declaradas (refs ⊆ decl) y Nova fusionada (R5)",
-          n_fns == 12 and refs <= decl and "GetApiMangasReactionsByMangaResponse" in decl
+          n_fns == 13 and refs <= decl and "GetApiMangasReactionsByMangaResponse" in decl
           and "getApiMangasNovaReactions" not in code and "__either" in code,
           f"fx={n_fns} decl={len(decl)} refs={len(refs)}")
     check("1c. cuerpo {} → Record<string, unknown> + SHAPE __empty_object",
@@ -180,6 +180,9 @@ def main():
               cwd=WORK, stdin=subprocess.DEVNULL,
               env={**os.environ, "RAE_BASE_URL": ""}).stderr,
           f"corto={n_ok} full={n_ok_full}")
+    # R10: env lleva RAE_EXTERNAL_WRITES=1 para que la write externa no aborte
+    # antes: el paso mide la TTY (sin --yes), igual que antes
+    env = {**env, "RAE_EXTERNAL_WRITES": "1"}
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
     check("12. demo --write SIN TTY: lista las escrituras y aborta (exit 1)",
           r.returncode == 1 and "--yes" in r.stdout and "ESCRITURAS" in r.stdout,
@@ -206,22 +209,47 @@ def main():
           f"exit={r.returncode}")
     # 16c: el escape hatch explícito permite pasar el bloqueo (llega a la TTY y aborta ahí)
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL,
-                        env={**env_prod, "RAE_WRITES_TO_PRODUCTION": "1", "RAE_CONFIRM_WRITES": "1"})
+                        env={**env_prod, "RAE_WRITES_TO_PRODUCTION": "1", "RAE_CONFIRM_WRITES": "1", "RAE_EXTERNAL_WRITES": "1"})
     # el hatch pasa el BLOQUEO: el flujo llega a ejecutar (pide TTY o corre
     # las escrituras). El exit code final depende de la red: desde el sandbox
     # el host real no responde, así que se acepta "sin mensaje de bloqueo" y
     # con el listado de ESCRITURAS o el [write] en marcha.
     out16c = r.stdout + r.stderr
     check("16c. RAE_WRITES_TO_PRODUCTION=1 --write --yes: el hatch pasa el bloqueo (ejecuta)",
-          "bloqueado" not in out16c and ("ESCRITURAS contra" in out16c or "[write]" in out16c or "OK  " in out16c),
+          "bloqueado" not in out16c and ("destinos FINALES" in out16c or "[write]" in out16c or "OK  " in out16c),
           f"exit={r.returncode} out={out16c[:150]}")
-    env_yes = {**os.environ, "RAE_BASE_URL": DEMO, "RAE_CONFIRM_WRITES": "1"}
+
+    # ---- R10: escrituras externas contenidas ----
+    # 17: staging NO redirige la escritura externa: sin autorización, aborta.
+    #     Con RAE_BASE_URL al staging local, el POST a external-demo.dev va a
+    #     SU host: el bloqueo externo debe abortar ANTES de confirmar.
+    env_stg2 = {**os.environ, "RAE_BASE_URL": "http://127.0.0.1:8902"}
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_stg2)
+    out17 = r.stdout + r.stderr
+    check("17. staging + --write: la escritura EXTERNA se bloquea (no escapa del staging)",
+          r.returncode == 1 and "destinos EXTERNOS" in out17 and "external-demo.dev" in out17 and "RAE_EXTERNAL_WRITES" in out17,
+          f"exit={r.returncode} out={out17[:180]}")
+    # 17b: con el hatch, la externa pasa al listado con SU destino real
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL,
+                        env={**env_stg2, "RAE_EXTERNAL_WRITES": "1"})
+    out17b = r.stdout + r.stderr
+    check("17b. + RAE_EXTERNAL_WRITES=1: prompt con destinos FINALES (externa a SU host, base a staging)",
+          "destinos FINALES" in out17b and "external-demo.dev/gd/" in out17b and "→ https://external-demo.dev" in out17b
+          and any("→ http://127.0.0.1:8902" in l for l in out17b.splitlines()),
+          f"exit={r.returncode} out={out17b[:200]}")
+    env_yes = {**os.environ, "RAE_BASE_URL": DEMO, "RAE_CONFIRM_WRITES": "1", "RAE_EXTERNAL_WRITES": "1"}
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes", "--full"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_yes)
     n_ok_w = len([l for l in r.stdout.splitlines() if l.startswith("OK  ")])
     has_write = any("[write]" in l for l in r.stdout.splitlines())
-    check("13b. demo --write --yes --full CON RAE_CONFIRM_WRITES=1: 18 ops incl. los 2 POST, exit 0",
-          r.returncode == 0 and n_ok_w >= 18 and has_write,
-          f"ok={n_ok_w} exit={r.returncode}")
+    # R10: con la write externa en el fixture, la externa va a SU host real
+    # (sin red desde el sandbox → FAIL); las internas van al staging local y
+    # deben completar. El exit 0 solo es alcanzable sin externas: se exige
+    # >=18 OK, [write] presente y que la única FAIL sea la externa.
+    n_fail_ext = len([l for l in r.stdout.splitlines() if l.startswith("FAIL") and "external-demo.dev" in l])
+    n_fail_total = len([l for l in r.stdout.splitlines() if l.startswith("FAIL")])
+    check("13b. demo --write --yes --full CON RAE_CONFIRM_WRITES=1: 18 ops incl. los 2 POST (externa tolerada)",
+          n_ok_w >= 18 and has_write and n_fail_total == n_fail_ext,
+          f"ok={n_ok_w} exit={r.returncode} fails={n_fail_total} (externa={n_fail_ext})")
 
     # 5. demo.mjs (JS) con los mismos fixes
     gen_js = (

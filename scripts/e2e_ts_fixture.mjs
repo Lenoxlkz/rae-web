@@ -55,9 +55,18 @@ for (const slug of ['la-historia-de-un-villano-boys-love', 'consorte-genio-del-v
 // 9. POST /api/{api}/public (chapter-reports)
 calls.push(mk('POST', '/api/chapter-reports/public', null, reportShape, JSON.stringify({ chapter_slug: 'mi-benefactor-no-es-un-buen-escritor-capitulo-1-xcfg', type: 'images', auto: true })));
 
+// R10: escritura a host EXTERNO (patrón iframes/gymnite) para los pasos 17/17b
+calls.push(new HttpCall({
+  method: 'POST', url: 'https://external-demo.dev/gd/1', query: { md: 'tok', fc: 'f' },
+  status: 200, mimeType: 'application/json', responseBody: EMPTY,
+  requestBody: JSON.stringify({ a: 1 }), requestBodyType: 'json',
+}));
+
 const p = new Project({ name: 'LectorTMO', calls });
 fs.mkdirSync(WORKDIR, { recursive: true });
 const files = cg.GENERATORS.typescript.gen(p);
 for (const f of files) fs.writeFileSync(WORKDIR + '/' + f.name, f.content);
 const code = files[0].content;
 const ifaces = (code.match(/export (interface|type) \w+Response/g) || []).length;
+
+

@@ -468,6 +468,15 @@ export function genJavaScript(project) {
   L.push('    this.operation = operation;');
   L.push('  }');
   L.push('}');
+  L.push('/** Host no autorizado (allowHosts): baseUrl en el constructor o la URL final de un request. */');
+  L.push('export class ApiHostError extends Error {');
+  L.push('  constructor(host, allowHosts) {');
+  L.push('    super(`Host no autorizado: ${host} (allowHosts: ${allowHosts.join(", ")})`);');
+  L.push('    this.name = "ApiHostError";');
+  L.push('    this.host = host;');
+  L.push('  }');
+  L.push('}');
+  L.push('');
   L.push('');
   L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
   L.push('export class ApiError extends Error {');
@@ -589,12 +598,13 @@ export function genJavaScript(project) {
   L.push('      throw new Error(`Protocolo no permitido: ${url.protocol} (solo http/https)`);');
   L.push('    }');
   L.push('    if (opts.allowHosts && !opts.allowHosts.includes(url.hostname)) {');
-  L.push('      throw new Error(`Host no autorizado: ${url.hostname} (allowHosts: ${opts.allowHosts.join(", ")})`);');
+  L.push('      throw new ApiHostError(url.hostname, opts.allowHosts);');
   L.push('    }');
   L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
   L.push('    this.timeoutMs = opts.timeoutMs ?? 10000;');
   L.push('    this.confirmWrites = opts.confirmWrites === true;');
   L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
+  L.push('    this.allowHosts = opts.allowHosts ?? null;');
   L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
   L.push('  }');
   L.push('');
@@ -606,6 +616,12 @@ export function genJavaScript(project) {
   L.push('    const RETRYABLE = new Set([429, 502, 503, 504]);');
   L.push('    const MAX_ERROR_BODY = 2048;');
   L.push('    const url = new URL(path, this.baseUrl + "/");');
+    L.push('    // R10: allowHosts se aplica a la URL FINAL de ESTA petición (no solo');
+    L.push('    // a baseUrl): una operación de otro host (URL absoluta, iframes/CDN)');
+    L.push('    // solo se permite si su host está autorizado explícitamente.');
+    L.push('    if (this.allowHosts && !this.allowHosts.includes(url.hostname)) {');
+    L.push('      throw new ApiHostError(url.hostname, this.allowHosts);');
+    L.push('    }');
   L.push('    // L-6: null = "no enviar esta clave" (default de variante sin esa query)');
   L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) if (v !== null && v !== undefined) url.searchParams.set(k, v);');
   L.push('    const idempotent = method === "GET" || method === "HEAD";');
@@ -727,7 +743,10 @@ export function genJavaScript(project) {
       // L-6: null = la clave solo apareció en OTRA variante de la operación;
       // el cliente NO debe enviar "clave=" vacía (antes: default '' y la
       // query llevaba siempre page= etc., que muchos backends rechazan).
-      return `${ca(k)} = ${isBodyKey || raw !== null ? JSON.stringify(isBodyKey ? raw : s(raw)) : 'null'}`;
+      // R10: efímeros (escrituras): null → no enviar. Lecturas: valor observado.
+      const isWriteOp = !['GET', 'HEAD'].includes(c.method.toUpperCase());
+      const effRaw = (isWriteOp && !isBodyKey) ? null : raw;
+      return `${ca(k)} = ${isBodyKey || effRaw !== null ? JSON.stringify(isBodyKey ? raw : s(effRaw)) : 'null'}`;
     });
     if (!flatBody && bodyJson !== null) defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
     defaults.push('signal');
@@ -831,7 +850,10 @@ export function genJavaScript(project) {
       // L-6: null = la clave solo apareció en OTRA variante de la operación;
       // el cliente NO debe enviar "clave=" vacía (antes: default '' y la
       // query llevaba siempre page= etc., que muchos backends rechazan).
-      return `${ca(k)} = ${isBodyKey || raw !== null ? JSON.stringify(isBodyKey ? raw : s(raw)) : 'null'}`;
+      // R10: efímeros (escrituras): null → no enviar. Lecturas: valor observado.
+      const isWriteOp = !['GET', 'HEAD'].includes(c.method.toUpperCase());
+      const effRaw = (isWriteOp && !isBodyKey) ? null : raw;
+      return `${ca(k)} = ${isBodyKey || effRaw !== null ? JSON.stringify(isBodyKey ? raw : s(effRaw)) : 'null'}`;
     });
     if (!flatBody && bodyJson !== null) defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
     defaults.push('signal');
@@ -876,14 +898,14 @@ export function genJavaScript(project) {
   }
   return [
     { name: 'api_client.mjs', language: 'javascript', content: L.join('\n') },
-    { name: 'demo.mjs', language: 'javascript', content: genJsDemo(opMeta) },
+    { name: 'demo.mjs', language: 'javascript', content: genJsDemo(opMeta, host) },
     // verificación de contratos (JS): fixtures reales o en vivo (solo GET)
     { name: 'check_fixture.mjs', language: 'javascript', content: genCheckFixtureMjs(opMeta) },
   ];
 }
 
 /** Demo seguro JS: solo lectura por defecto; --write para incluir los POST. */
-function genJsDemo(opMeta) {
+function genJsDemo(opMeta, host) {
   const L = [];
   L.push('// Smoke test del cliente generado.');
   L.push('// Por defecto SOLO LECTURA (sin POST/PUT/DELETE). Usa --write para incluir escrituras.');
@@ -901,13 +923,22 @@ function genJsDemo(opMeta) {
   L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
-  const jsHost = urlHost(opMeta[0].group[0]) || 'https://example.com';
+  // R10: destino final. DESTINO usa el host DOMINANTE (igual que BASE_URL del
+  // cliente y que el README), no calls[0] de opMeta: con mezcla de hosts, la
+  // primera operación puede ser del dominio minoritario.
+  const jsHost = host || 'https://example.com'; // R10: host dominante del proyecto
+  // dest(): destino REAL de cada endpoint. Las operaciones de otro host (URL
+  // absoluta) van a SU dominio aunque setBaseUrl(RAE_BASE_URL) apunte a
+  // staging: el demo debe mostrar y proteger ese destino, no el base.
   L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(jsHost)};`);
+  L.push(`const HOST_BASE = ${JSON.stringify(jsHost)}; // host dominante capturado`);
+  L.push(`const dest = (label) => { const i = label.indexOf("http://") >= 0 ? label.indexOf("http://") : label.indexOf("https://"); if (i < 0) return DESTINO; const o = new URL(label.slice(i)).origin; return o === HOST_BASE ? DESTINO : o; };`);
   L.push(`const ES_PROD = DESTINO === ${JSON.stringify(jsHost)};`);
   L.push('const WRITES_TO_PROD = process.env.RAE_WRITES_TO_PRODUCTION === "1" || process.env.RAE_WRITES_TO_PRODUCTION === "true";');
+  L.push('const EXTERNAL_OK = process.env.RAE_EXTERNAL_WRITES === "1" || process.env.RAE_EXTERNAL_WRITES === "true";');
   L.push('if (ES_PROD) {');
   L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
-  L.push('  console.warn(`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (${DESTINO}). Apunta a staging con RAE_BASE_URL si no es lo que quieres.`);');
+  L.push('  console.warn(`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (${DESTINO}, host dominante de la captura). Apunta a staging con RAE_BASE_URL si no es lo que quieres.`);');
   L.push('  // R9: --write contra producción se BLOQUEA (antes solo avisaba).');
   L.push('  if (WRITE && !WRITES_TO_PROD) {');
   L.push('    console.error("✖ --write contra PRODUCCIÓN está bloqueado. Las escrituras mutan datos reales.");');
@@ -936,6 +967,20 @@ function genJsDemo(opMeta) {
     L.push(`  { label: ${JSON.stringify(m.key)}, write: ${write}, fn: ${JSON.stringify(m.fn)}, invoke: () => ${call} },`);
   }
   L.push('  ];');
+  L.push('    // R10: destino final. Escrituras cuyo destino ≠ base (host externo,');
+  L.push('    // iframes/CDN) NO siguen a RAE_BASE_URL: aunque apuntes a staging, esa');
+  L.push('    // escritura iría al dominio externo REAL. Sin autorización explícita,');
+  L.push('    // aborta antes de pedir confirmación (y antes de listar nada).');
+  L.push('    if (WRITE && !EXTERNAL_OK) {');
+  L.push('      const externas = endpoints.filter(e => e.write && dest(e.label) !== DESTINO);');
+  L.push('      if (externas.length) {');
+  L.push('        console.error("✖ --write con destinos EXTERNOS sin autorizar:");');
+  L.push('        for (const e of externas) console.error(`   ${e.label} → ${dest(e.label)}`);');
+  L.push('        console.error("   Esas escrituras van a OTRO host aunque RAE_BASE_URL apunte a staging.");');
+  L.push('        console.error("   Si de verdad quieres escribirlas, exporta RAE_EXTERNAL_WRITES=1 (además de la confirmación normal).");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('    }');
   L.push('  const writes = endpoints.filter((e) => e.write);');
   L.push('  let plan = endpoints.filter((e) => !e.write);');
   L.push('  // R8: smoke corto por defecto: una lectura por operación, máx. MAX_SMOKE.');
@@ -956,14 +1001,14 @@ function genJsDemo(opMeta) {
   L.push('    console.log(`Modo solo-lectura: ${writes.length} escrituras omitidas (--write para incluirlas)`);');
   L.push('  }');
   L.push('  if (WRITE && writes.length > 0) {');
-  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra ${DESTINO}:`);');
-  L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
+  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS — destinos FINALES:`);');
+  L.push('    for (const w of writes) console.log(`   ${w.label} → ${dest(w.label)}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
   L.push('        console.log(`\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras contra ${DESTINO} (solo staging/CI).`);');
   L.push('        process.exit(1);');
   L.push('      }');
-  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${DESTINO} [y/N] `);');
+  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${[...new Set(writes.map(w => dest(w.label)))].join(", ")} [y/N] `);');
   L.push('      const answer = await new Promise((resolve) => {');
   L.push('        process.stdin.setEncoding("utf8");');
   L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
@@ -1500,11 +1545,18 @@ export function genTypeScript(project) {
       const isBodyKey = flatBody && k in flatBody;
       // L-6: null = clave solo vista en otra variante → no enviar "clave="
       const raw = isBodyKey ? flatBody[k] : ((c.query || {})[k] ?? pp.find(p => p.name === k)?.value ?? null);
-      defaults.push(`${ca(k)} = ${isBodyKey || raw !== null ? JSON.stringify(isBodyKey ? raw : s(raw)) : 'null'}`);
+      // R10: efímeros. En ESCRITURAS (POST/PUT/PATCH/DELETE), los query params
+      // observados (tokens opacos de la captura: caducan y delatan el entorno)
+      // van como null → el cliente no los envía. El valor real se pasa al
+      // llamar. En LECTURAS se conservan: suelen ser parte del contrato URL.
+      const isWriteOp = !['GET', 'HEAD'].includes(c.method.toUpperCase());
+      const effRaw = (isWriteOp && !isBodyKey) ? null : raw;
+      defaults.push(`${ca(k)} = ${isBodyKey || effRaw !== null ? JSON.stringify(isBodyKey ? raw : s(effRaw)) : 'null'}`);
       // FIX typecheck: default null (clave solo vista en otra variante) exige
       // que el tipo acepte null; antes "order?: string" + "order = null"
       // fallaba en tsc --strict (TS2322) en método Y función exportada.
-      const argType = isBodyKey ? (raw === null ? 'null' : typeof raw) : (raw === null ? 'string | null' : 'string');
+      // R10: efímeros — el default null exige string | null en la anotación
+      const argType = isBodyKey ? (raw === null ? 'null' : typeof raw) : (effRaw === null ? 'string | null' : 'string');
       annots.push(`${ca(k)}?: ${argType}`);
     }
     if (!flatBody && bodyJson !== null) {
@@ -1604,6 +1656,17 @@ export function genTypeScript(project) {
   L.push('    this.name = "ApiWriteGuardError";');
   L.push('  }');
   L.push('}');
+  L.push('/** Host no autorizado (allowHosts): baseUrl en el constructor o la URL final de un request. */');
+  L.push('export class ApiHostError extends Error {');
+  L.push('  constructor(');
+  L.push('    public readonly host: string,');
+  L.push('    allowHosts: string[],');
+  L.push('  ) {');
+  L.push('    super(`Host no autorizado: ${host} (allowHosts: ${allowHosts.join(", ")})`);');
+  L.push('    this.name = "ApiHostError";');
+  L.push('  }');
+  L.push('}');
+  L.push('');
   L.push('');
   L.push('/** Error HTTP: estado, ruta y cuerpo truncado (2 KB máx.). */');
   L.push('export class ApiError extends Error {');
@@ -1728,6 +1791,7 @@ export function genTypeScript(project) {
   L.push('  private readonly timeoutMs: number;');
   L.push('  private readonly retries: number;');
   L.push('  private readonly doFetch: typeof fetch;');
+  L.push('  private readonly allowHosts: string[] | null;');
   L.push('');
   L.push('  constructor(opts: ApiClientOptions) {');
   L.push('    const url = new URL(opts.baseUrl); // valida el formato');
@@ -1735,13 +1799,14 @@ export function genTypeScript(project) {
   L.push('      throw new Error(`Protocolo no permitido: ${url.protocol} (solo http/https)`);');
   L.push('    }');
   L.push('    if (opts.allowHosts && !opts.allowHosts.includes(url.hostname)) {');
-  L.push('      throw new Error(`Host no autorizado: ${url.hostname} (allowHosts: ${opts.allowHosts.join(", ")})`);');
+  L.push('      throw new ApiHostError(url.hostname, opts.allowHosts);');
   L.push('    }');
   L.push('    this.baseUrl = url.origin + url.pathname.replace(/\\/$/, "");');
   L.push('    this.timeoutMs = opts.timeoutMs ?? 10_000;');
   L.push('    this.confirmWrites = opts.confirmWrites === true;');
   L.push('    this.retries = Math.max(0, Math.min(3, opts.retries ?? 1));');
   L.push('    this.doFetch = opts.fetchImpl ?? fetch;');
+    L.push('    this.allowHosts = opts.allowHosts ?? null;');
   L.push('  }');
   L.push('');
   L.push('  /** Transporte central: timeout (incluida la lectura del cuerpo), reintentos idempotentes, errores tipados. */');
@@ -1756,6 +1821,12 @@ export function genTypeScript(project) {
   L.push('      throw new ApiWriteGuardError(`${method} ${path}`, "confirmWrites no está activado: usa createApiClient({ confirmWrites: true }) o setConfirmWrites(true), y asegúrate de apuntar a staging");');
   L.push('    }');
   L.push('    const url = new URL(path, this.baseUrl + "/");');
+    L.push('    // R10: allowHosts se aplica a la URL FINAL de ESTA petición (no solo');
+    L.push('    // a baseUrl): una operación de otro host (URL absoluta, iframes/CDN)');
+    L.push('    // solo se permite si su host está autorizado explícitamente.');
+    L.push('    if (this.allowHosts && !this.allowHosts.includes(url.hostname)) {');
+    L.push('      throw new ApiHostError(url.hostname, this.allowHosts);');
+    L.push('    }');
   L.push('    // L-6: null = "no enviar esta clave" (default de variante sin esa query)');
   L.push('    if (init.query) for (const [k, v] of Object.entries(init.query)) if (v !== null && v !== undefined) url.searchParams.set(k, v);');
   L.push('    const idempotent = method === "GET" || method === "HEAD";');
@@ -2054,12 +2125,16 @@ function genTsDemo(opMeta, host) {
   L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
+  // R10: destino final (host dominante + dest por endpoint), igual que JS.
   L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(host)};`);
+  L.push(`const HOST_BASE: string = ${JSON.stringify(host)}; // host dominante capturado`);
+  L.push('const dest = (label: string): string => { const i = label.indexOf("http://") >= 0 ? label.indexOf("http://") : label.indexOf("https://"); if (i < 0) return DESTINO; const o = new URL(label.slice(i)).origin; return o === HOST_BASE ? DESTINO : o; };');
   L.push(`const ES_PROD = DESTINO === ${JSON.stringify(host)};`);
   L.push('const WRITES_TO_PROD = process.env.RAE_WRITES_TO_PRODUCTION === "1" || process.env.RAE_WRITES_TO_PRODUCTION === "true";');
+  L.push('const EXTERNAL_OK = process.env.RAE_EXTERNAL_WRITES === "1" || process.env.RAE_EXTERNAL_WRITES === "true";');
   L.push('if (ES_PROD) {');
   L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
-  L.push(`  console.warn(\`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (\${DESTINO}) con \${FULL ? ${JSON.stringify(String(nTotalReads))} + ' lecturas (full)' : '12 lecturas'}. Apunta a staging con RAE_BASE_URL si no es lo que quieres.\`);`);
+  L.push(`  console.warn(\`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (\${DESTINO}, host dominante de la captura) con \${FULL ? ${JSON.stringify(String(nTotalReads))} + ' lecturas (full)' : '12 lecturas'}. Apunta a staging con RAE_BASE_URL si no es lo que quieres.\`);`);
   L.push('  // R9: --write contra producción se BLOQUEA (antes solo avisaba).');
   L.push('  // Escape hatch explícito para quien de verdad lo quiera.');
   L.push('  if (WRITE && !WRITES_TO_PROD) {');
@@ -2111,6 +2186,20 @@ function genTsDemo(opMeta, host) {
     }
   }
   L.push('  ];');
+  L.push('    // R10: destino final. Escrituras cuyo destino ≠ base (host externo,');
+  L.push('    // iframes/CDN) NO siguen a RAE_BASE_URL: aunque apuntes a staging, esa');
+  L.push('    // escritura iría al dominio externo REAL. Sin autorización explícita,');
+  L.push('    // aborta antes de pedir confirmación (y antes de listar nada).');
+  L.push('    if (WRITE && !EXTERNAL_OK) {');
+  L.push('      const externas = endpoints.filter(e => e.write && dest(e.label) !== DESTINO);');
+  L.push('      if (externas.length) {');
+  L.push('        console.error("✖ --write con destinos EXTERNOS sin autorizar:");');
+  L.push('        for (const e of externas) console.error(`   ${e.label} → ${dest(e.label)}`);');
+  L.push('        console.error("   Esas escrituras van a OTRO host aunque RAE_BASE_URL apunte a staging.");');
+  L.push('        console.error("   Si de verdad quieres escribirlas, exporta RAE_EXTERNAL_WRITES=1 (además de la confirmación normal).");');
+  L.push('        process.exit(1);');
+  L.push('      }');
+  L.push('    }');
   L.push('  const writes = endpoints.filter((e) => e.write);');
   L.push('  let plan = endpoints.filter((e) => !e.write);');
   L.push('  // R8: smoke corto por defecto: una lectura por operación, máx. MAX_SMOKE.');
@@ -2133,14 +2222,14 @@ function genTsDemo(opMeta, host) {
   L.push('  }');
   L.push('  if (WRITE && writes.length > 0) {');
   L.push('    // las escrituras se muestran ANTES de ejecutar: método, ruta y destino');
-  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra ${DESTINO}:`);');
-  L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
+  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS — destinos FINALES:`);');
+  L.push('    for (const w of writes) console.log(`   ${w.label} → ${dest(w.label)}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
   L.push('        console.log(`\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras contra ${DESTINO} (solo staging/CI).`);');
   L.push('        process.exit(1);');
   L.push('      }');
-  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${DESTINO} [y/N] `);');
+  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${[...new Set(writes.map(w => dest(w.label)))].join(", ")} [y/N] `);');
   L.push('      const answer = await new Promise<string>((resolve) => {');
   L.push('        process.stdin.setEncoding("utf8");');
   L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
@@ -2780,8 +2869,8 @@ export function genReadme(project, langId) {
   L.push('');
   L.push(`Este cliente expone **${ops.length} operaciones** (funciones exportadas y métodos de \`ApiClient\`), consolidadas desde las ${calls.length} llamadas capturadas. Las que comparten método y plantilla de ruta se unen en una sola función con la unión de sus parámetros.`);
   L.push('');
-  L.push('| # | Función | Método | Ruta | Llamadas | Parámetros |');
-  L.push('|---|---------|--------|------|----------|------------|');
+  L.push('| # | Función | Método | Ruta | Host | Llamadas | Parámetros |');
+  L.push('|---|---------|--------|------|------|----------|------------|');
   ops.forEach((o, i) => {
     const { method, host: oh, tpl } = splitOpKey(o.key);
     const first = o.group[0];
@@ -2797,7 +2886,7 @@ export function genReadme(project, langId) {
     const am = argMapper([...qk, ...pp.map(p => p.name), ...(flatBody ? Object.keys(flatBody) : [])]);
     const ca = k => camel(am.get(k));
     const params = [...qk.map(ca), ...pp.map(p => ca(p.name)), ...(flatBody ? Object.keys(flatBody).map(ca) : [])];
-    L.push(`| ${i + 1} | \`${fn}\` | ${method} | \`${tpl}\` | ${o.group.length} | ${params.length ? params.map(x => `\`${x}\``).join(', ') : '—'} |`);
+    L.push(`| ${i + 1} | \`${fn}\` | ${method} | \`${tpl}\` | \`${oh ? new URL(oh).host : host0}\` | ${o.group.length} | ${params.length ? params.map(x => `\`${x}\``).join(', ') : '—'} |`);
   });
   L.push('');
   L.push('### Ejemplo');
@@ -2968,8 +3057,21 @@ export function genReadme(project, langId) {
     L.push('');
     L.push('## Entorno y base URL');
     L.push('');
-    const host0 = calls.length ? urlHost(calls[0]) : 'https://example.com';
-    L.push(`El cliente apunta POR DEFECTO a **producción** (\`${host0}\`): toda llamada a las funciones exportadas, sin configurar nada, va al sitio real.`);
+    const host0 = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com'; // R10: host dominante en README, igual que BASE_URL
+    L.push(`El cliente apunta POR DEFECTO a **producción** (\`${host0}\`, el host dominante de la captura): toda llamada a las funciones exportadas, sin configurar nada, va al sitio real.`);
+    // R10: hosts externos. Las operaciones capturadas en OTROS dominios no
+    // siguen BASE_URL: avisar con su propia sección.
+    const extHosts = [...new Set(calls.map(c => urlHost(c)).filter(Boolean))].filter(h => h !== host0);
+    if (extHosts.length) {
+      L.push('');
+      L.push('### Hosts externos (iframes / otros dominios)');
+      L.push('');
+      L.push(`Parte del tráfico capturado vive en otros dominios: **${extHosts.join('**, **')}**. Esas funciones llevan la URL absoluta de su servidor real y **NO las redirige \`RAE_BASE_URL\` ni \`setBaseUrl()\`**: apuntar el cliente a staging no cambia su destino.`);
+      L.push('');
+      L.push('- Para autorizarlas explícitamente: \`createApiClient({ allowHosts: [...] })\` restringe qué hosts puede tocar (incluida la URL final de cada petición).');
+      L.push('- \`npm run demo:write\` las bloquea por defecto: necesitan \`RAE_EXTERNAL_WRITES=1\` además de la confirmación normal.');
+      L.push('- Si un token capturado (query de una escritura) caducó, pásalo al llamar: los valores efímeros ya no van incrustados como defecto.');
+    }
     L.push('');
     L.push('- Para staging/desarrollo: `RAE_BASE_URL=https://tu-staging npm run demo` — el demo la lee y redirige todas las llamadas sin tocar código.');
     L.push('- En código propio: `setBaseUrl("https://tu-staging")` antes de la primera llamada, o `createApiClient({ baseUrl: "https://tu-staging" })` para instancias independientes' + (calls.some(c => /^(POST|PUT|PATCH|DELETE)$/.test(c.method)) ? ' (ver también [Escrituras y guarda](#escrituras-y-guarda-confirmwrites))' : '') + '.');

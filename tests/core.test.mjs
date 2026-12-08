@@ -1084,7 +1084,7 @@ test('R5-5: README documenta producción por defecto + RAE_BASE_URL', () => {
   const p = new Project({ name: 'T', calls: [mk()] });
   const r = genReadme(p, 'typescript')[0].content;
   assert.ok(r.includes('## Entorno y base URL'), 'sección entorno');
-  assert.ok(r.includes('**producción** (`https://tmo.dev`)'), 'host de producción visible');
+  assert.ok(r.includes('**producción** (`https://tmo.dev`, el host dominante'), 'host de producción visible');
   assert.ok(r.includes('RAE_BASE_URL'), 'documenta RAE_BASE_URL');
   assert.ok(r.includes('setBaseUrl'), 'documenta setBaseUrl');
 });
@@ -1160,7 +1160,7 @@ test('R6-2: README lista operaciones consolidadas (no las 188 llamadas) y sin re
   const readme = genReadme(p, 'typescript')[0].content;
   // tabla de operaciones: UNA fila por función, no por llamada
   assert.ok(readme.includes('## Operaciones'), 'sección Operaciones');
-  assert.ok(readme.includes('| 1 | \`getApiMangasByManga\` | GET | \`/api/mangas/{manga}\` | 4 |'), 'fila consolidada con conteo');
+  assert.ok(readme.includes('| 1 | \`getApiMangasByManga\` | GET | \`/api/mangas/{manga}\` | \`a.dev\` | 4 |'), 'fila consolidada con conteo (con Host)');
   // la captura completa va al ANEXO
   assert.ok(readme.includes('## Anexo: llamadas capturadas'), 'anexo de captura');
   // sin restos que no aplican a TS
@@ -1321,9 +1321,10 @@ test('R9-1: demo --write contra producción se BLOQUEA (exit 1), escape hatch ex
     assert.ok(demo.includes('RAE_WRITES_TO_PRODUCTION'), gen + ': escape hatch documentado en el código');
     assert.ok(demo.includes('--write contra PRODUCCIÓN está bloqueado'), gen + ': mensaje de bloqueo');
     assert.ok(demo.includes('process.exit(1)'), gen + ': sale con error');
-    // el prompt de confirmación muestra el HOST, no solo rutas
-    assert.ok(/ESCRITURAS contra \$\{DESTINO\}/.test(demo), gen + ': prompt con host');
-    assert.ok(/mutan datos reales en \$\{DESTINO\}/.test(demo), gen + ': [y/N] con host');
+    // R10: el prompt muestra los DESTINOS FINALES y el [y/N] los hosts reales
+    assert.ok(/ESCRITURAS — destinos FINALES/.test(demo), gen + ': prompt con destinos');
+    assert.ok(/\$\{dest\(w\.label\)\}/.test(demo), gen + ': destino por escritura');
+    assert.ok(/writes\.map\(w => dest\(w\.label\)\)/.test(demo), gen + ': [y/N] con hosts reales');
   }
 });
 
@@ -1363,4 +1364,78 @@ test('R9-4: la clave de operations() lleva el host (documentado en docstring)', 
   ];
   const ops = operations(calls);
   assert.equal(ops[0].key, 'GET https://a.dev/api/users/{user_id}');
+});
+
+
+/* -------- Revisión 10: escrituras externas contenidas + efímeros + coherencia host -------- */
+
+test('R10-1: allowHosts se aplica a la URL FINAL de cada request (no solo baseUrl)', async () => {
+  const mk = (u) => new HttpCall({
+    method: 'GET', url: u, status: 200, mimeType: 'application/json', responseBody: '{"data":[]}',
+  });
+  const p = new Project({ name: 'T', calls: [
+    mk('https://a.dev/api/users'),
+    mk('https://cdn.b.dev/api/videos'),
+  ]});
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  assert.ok(api.includes('export class ApiHostError'), 'clase ApiHostError exportada');
+  assert.ok(/if \(this\.allowHosts && !this\.allowHosts\.includes\(url\.hostname\)\)/.test(api), 'request() valida el host de la URL final');
+  assert.ok(api.includes('this.allowHosts = opts.allowHosts ?? null'), 'el constructor guarda allowHosts');
+});
+
+test('R10-2: demo — escrituras con destino externo se bloquean sin RAE_EXTERNAL_WRITES', () => {
+  const mk = (m, u, body) => new HttpCall({
+    method: m, url: u, status: m === 'POST' ? 204 : 200,
+    requestBody: body ? JSON.stringify(body) : undefined, requestBodyType: body ? 'json' : undefined,
+    mimeType: 'application/json', responseBody: m === 'POST' ? '' : JSON.stringify({ ok: true }),
+  });
+  const p = new Project({ name: 'T', calls: [
+    mk('GET', 'https://a.dev/api/x'),
+    mk('POST', 'https://a.dev/api/views', { a: 1 }),
+    mk('POST', 'https://cdn.b.dev/gd/1', { b: 2 }),
+  ]});
+  for (const gen of ['typescript', 'javascript']) {
+    const files = GENERATORS[gen].gen(p);
+    const demo = files.find(f => /demo\.(ts|mjs)$/.test(f.name)).content;
+    assert.ok(demo.includes('RAE_EXTERNAL_WRITES'), gen + ': hatch documentado');
+    assert.ok(demo.includes('dest(e.label) !== DESTINO'), gen + ': compara destino FINAL por escritura');
+    assert.ok(/destinos FINALES/.test(demo), gen + ': prompt por destino');
+    assert.ok(demo.includes('HOST_BASE'), gen + ': host base capturado (dominante)');
+    // DESTINO usa el host dominante, no calls[0] de opMeta (aquí cdn.b.dev es
+    // minoritario pero aparece primero... con 2 hosts 1-1 el dominante es a.dev
+    // por orden de frecuencia: a.dev=2, cdn.b.dev=1)
+    assert.ok(/DESTINO = process\.env\.RAE_BASE_URL \|\| "https:\/\/a\.dev"/.test(demo), gen + ': DESTINO = host dominante');
+  }
+});
+
+test('R10-3: query params de ESCRITURAS van null (efímeros), lecturas intactas', () => {
+  const mk = (m, u, query) => new HttpCall({
+    method: m, url: u, query: query || {}, status: 200, mimeType: 'application/json',
+    responseBody: '{"ok":true}',
+  });
+  const p = new Project({ name: 'T', calls: [
+    mk('POST', 'https://a.dev/gd/1', { md: 'abc', fc: 'def' }),
+    mk('GET', 'https://a.dev/api/mangas', { genre: '18', token: 'xyz' }),
+  ]});
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  // escritura: tokens null → no enviados
+  assert.ok(/postGd\w*\(\{ md = null, fc = null/.test(api), 'tokens de la escritura = null');
+  assert.ok(/md\?: string \| null/.test(api), 'anotación string | null para efímeros');
+  // lectura: valores observados como default
+  assert.ok(/getApiMangas\w*\(\{ genre = "18", token = "xyz"/.test(api), 'lectura conserva sus query como default');
+});
+
+test('R10-4: README — host por defecto = dominante + sección Hosts externos', () => {
+  const mk = (u) => new HttpCall({ method: 'GET', url: u, status: 200, mimeType: 'application/json', responseBody: '{"data":[]}' });
+  const p = new Project({ name: 'T', calls: [
+    mk('https://a.dev/api/x'), mk('https://a.dev/api/y'), mk('https://a.dev/api/z'),
+    mk('https://cdn.b.dev/gd/1'),
+  ]});
+  const md = genReadme(p, 'typescript')[0].content;
+  assert.ok(md.includes('`https://a.dev`, el host dominante'), 'README usa el dominante');
+  assert.ok(md.includes('### Hosts externos'), 'sección hosts externos');
+  assert.ok(md.includes('cdn.b.dev') && md.includes('NO las redirige'), 'advertencia de no-redirección');
+  assert.ok(/\| 1 \| `\w+` \| GET \| `\/api\/x` \| `a\.dev` \|/.test(md), 'tabla MD con columna Host');
 });
