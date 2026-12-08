@@ -159,6 +159,66 @@ def main():
         check("15. HAR importado suma llamadas", n >= 2, f"llamadas={n}")
         page.screenshot(path=f"{SHOTS}/07-har-importado.png")
 
+        # --- R9: hosts cruzados (iframes/CDN): panel, badge y aviso de Solo API ---
+        har2 = {
+            "log": {"version": "1.2", "entries": [
+                {"startedDateTime": "2026-12-03T10:01:00Z", "time": 10,
+                 "request": {"method": "GET", "url": "https://api.demo.com/api/products?limit=3",
+                             "headers": [], "queryString": [{"name": "limit", "value": "3"}], "cookies": []},
+                 "response": {"status": 200, "headers": [],
+                              "content": {"mimeType": "application/json", "text": '{"items": [1]}'}}},
+                {"startedDateTime": "2026-12-03T10:02:00Z", "time": 10,
+                 "request": {"method": "GET", "url": "https://cdn.demo.net/media/manifest.m3u8",
+                             "headers": [], "queryString": [], "cookies": []},
+                 "response": {"status": 200, "headers": [],
+                              "content": {"mimeType": "application/json", "text": '{"seg": []}'}}},
+                {"startedDateTime": "2026-12-03T10:03:00Z", "time": 10,
+                 "request": {"method": "GET", "url": "https://api.demo.com/api/orders",
+                             "headers": [], "queryString": [], "cookies": []},
+                 "response": {"status": 200, "headers": [],
+                              "content": {"mimeType": "application/json", "text": '{"data": []}'}}}
+            ]}
+        }
+        # estado limpio y determinista antes del bloque R9
+        page.click('[data-nav="capture"]')
+        page.click("#btn-clear-all")
+        page.wait_for_timeout(300)
+        har2_path = f"{SHOTS}/cross-host.har"
+        with open(har2_path, "w") as f:
+            json.dump(har2, f)
+        page.click('[data-nav="capture"]')
+        page.click('.tab[data-tab="har"]')
+        page.set_input_files("#har-file", har2_path)
+        page.click("#btn-load-har")
+        page.wait_for_timeout(400)
+        page.click('[data-nav="curate"]')
+        panel_visible = page.locator("#hosts-panel").is_visible()
+        n_chips = page.locator(".host-chip").count()
+        check("17. panel de dominios visible (iframes/CDN, ≥2 dominios)", panel_visible and n_chips >= 2, f"visible={panel_visible} chips={n_chips}")
+        # Solo API: la del CDN (.m3u8) NO calza el filtro → toast de aviso
+        page.click("#btn-select-none")   # anular selecciones residuales de pasos previos
+        page.wait_for_timeout(400)
+        # el toast vive 3 s: leerlo inmediatamente tras el clic
+        page.click("#btn-select-api")
+        page.wait_for_timeout(1200)   # el handler re-renderiza 5 filas: dar margen al toast
+        toasts = page.locator(".toast").all_inner_texts()
+        warned = any("otros dominios" in x or "other domains" in x for x in toasts)
+        n_sel = page.locator(".call-item.sel").count()
+        # la fila del CDN (.m3u8) en concreto no calza el filtro y no queda sel
+        m3u8_sel = page.locator(".call-item.sel", has_text="m3u8").count()
+        check("18. Solo API avisa de llamadas de otros dominios fuera del filtro", warned and n_sel >= 2 and m3u8_sel == 0, f"toasts={toasts[:2]} sel={n_sel} m3u8_sel={m3u8_sel}")
+        badge = page.locator(".call-host-badge").count()
+        check("19. badge 'otro dominio' en llamadas del CDN", badge >= 1, f"badges={badge}")
+        page.screenshot(path=f"{SHOTS}/08-cross-host.png")
+        # chip del CDN: clic selecciona SOLO sus llamadas
+        page.locator(".host-chip", has_text="cdn.demo.net").first.click()
+        page.wait_for_timeout(300)
+        # tras el clic en el chip del CDN: SOLO su fila queda seleccionada
+        n_sel_cdn = page.locator(".call-item.sel").count()
+        others = page.locator(".call-item.sel .call-host-badge").count()
+        check("20. chip de dominio selecciona solo las llamadas de ese host", n_sel_cdn == 1 and others == 1, f"sel={n_sel_cdn} cdn_sel={others}")
+        page.screenshot(path=f"{SHOTS}/09-chip-click.png")
+
         # errores JS acumulados al final
         check("16. cero errores de consola en todo el flujo", not errors, "; ".join(errors[:3]))
 

@@ -1003,7 +1003,7 @@ test('R5-1: plantilla literal con slug-sin-guiones se fusiona con la paramétric
   const calls = [mk('one-piece'), mk('one-piece'), mk('nova'), mk('nova')];
   const ops = operations(calls);
   assert.equal(ops.length, 1, `una sola operación, no ${ops.length}`);
-  assert.equal(ops[0].key, 'GET /api/mangas/{manga}/reviews');
+  assert.equal(ops[0].key, 'GET https://tmo.dev/api/mangas/{manga}/reviews'); // R9: la clave lleva el host
   assert.equal(ops[0].group.length, 4, 'las 4 llamadas en el grupo fusionado');
 });
 
@@ -1303,4 +1303,64 @@ test('R8-4: test_local endurecido: asserts de forma, no () => true', async () =>
   assert.ok(tl.includes('Array.isArray'), 'comprueba la forma de reactions []');
   assert.ok(/r3.{0,20}=== 5/.test(tl), 'comprueba el valor del objeto reactions');
   assert.ok(tl.includes('v instanceof ApiValidationError'), 'sigue verificando el error de contrato');
+});
+
+
+/* -------- Revisión 9: escrituras a producción bloqueadas + hosts cruzados -------- */
+
+test('R9-1: demo --write contra producción se BLOQUEA (exit 1), escape hatch explícito', () => {
+  const mk = (m, u, body) => new HttpCall({
+    method: m, url: 'https://prod.dev' + u, status: m === 'POST' ? 204 : 200,
+    requestBody: body ? JSON.stringify(body) : undefined, requestBodyType: body ? 'json' : undefined,
+    mimeType: 'application/json', responseBody: m === 'POST' ? '' : JSON.stringify({ ok: true }),
+  });
+  const p = new Project({ name: 'T', calls: [mk('GET', '/api/x'), mk('POST', '/api/views', { a: 1 })] });
+  for (const gen of ['typescript', 'javascript']) {
+    const files = GENERATORS[gen].gen(p);
+    const demo = files.find(f => /demo\.(ts|mjs)$/.test(f.name)).content;
+    assert.ok(demo.includes('RAE_WRITES_TO_PRODUCTION'), gen + ': escape hatch documentado en el código');
+    assert.ok(demo.includes('--write contra PRODUCCIÓN está bloqueado'), gen + ': mensaje de bloqueo');
+    assert.ok(demo.includes('process.exit(1)'), gen + ': sale con error');
+    // el prompt de confirmación muestra el HOST, no solo rutas
+    assert.ok(/ESCRITURAS contra \$\{DESTINO\}/.test(demo), gen + ': prompt con host');
+    assert.ok(/mutan datos reales en \$\{DESTINO\}/.test(demo), gen + ': [y/N] con host');
+  }
+});
+
+test('R9-2: llamadas de OTRO host no se remapean al principal (iframes/CDN)', () => {
+  const calls = [
+    new HttpCall({ method: 'GET', url: 'https://anime.example.com/api/mangas', status: 200, mimeType: 'application/json', responseBody: '{"data":[{"slug":"a"}]}' }),
+    new HttpCall({ method: 'GET', url: 'https://cdn.videos.example.net/api/videos', status: 200, mimeType: 'application/json', responseBody: '{"data":[{"mp4":"x"}]}' }),
+  ];
+  const p = new Project({ name: 'X', calls });
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  // la operación del CDN debe pedir la URL de SU host, no la relativa al principal
+  assert.ok(api.includes('https://cdn.videos.example.net/api/videos'), 'la función lleva la URL absoluta del CDN');
+  // y NO al revés: el método del CDN no debe pedir /api/videos relativo (que iría al host principal)
+  const m = api.match(/getApiVideos[\s\S]{0,200}?this\.request<[^>]+>\("GET", ([^,]+),/);
+  assert.ok(m, 'método getApiVideos encontrado');
+  assert.ok(m[1].includes('cdn.videos.example.net'), 'el request del CDN usa su host: ' + m[1]);
+  // BASE_URL = host dominante (el del sitio, no el del CDN minoritario)
+  assert.ok(api.includes('BASE_URL: string = "https://anime.example.com"'), 'BASE_URL es el host dominante');
+});
+
+test('R9-3: dos hosts con la MISMA ruta generan DOS funciones distintas', () => {
+  const mk = (host, name) => new HttpCall({ method: 'GET', url: `https://${host}/api/users/42`, status: 200, mimeType: 'application/json', responseBody: JSON.stringify({ id: '42', name }) });
+  const p = new Project({ name: 'T', calls: [mk('a.dev', 'Ana'), mk('cdn.b.dev', 'Bob')] });
+  const files = GENERATORS.typescript.gen(p);
+  const api = files.find(f => f.name === 'api_client.ts').content;
+  // dos interfaces/métodos (a.dev y cdn.b.dev comparten plantilla pero no host)
+  const n = (api.match(/getApiUsers\w*\(/g) || []).length;
+  assert.ok(n >= 2, 'dos métodos para la misma ruta en hosts distintos: ' + n);
+  assert.ok(api.includes('https://cdn.b.dev/api/users/'), 'el método del segundo host lleva su URL');
+});
+
+test('R9-4: la clave de operations() lleva el host (documentado en docstring)', async () => {
+  const { operations } = await import(`file://${join(CORE, 'codegen.js')}`);
+  const calls = [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/users/42', status: 200, mimeType: 'application/json', responseBody: '{"id":"42"}' }),
+  ];
+  const ops = operations(calls);
+  assert.equal(ops[0].key, 'GET https://a.dev/api/users/{user_id}');
 });

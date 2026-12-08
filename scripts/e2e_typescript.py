@@ -189,6 +189,32 @@ def main():
     check("13a. demo --write --yes SIN RAE_CONFIRM_WRITES: --yes ignorado, aborta exit 1",
           r.returncode == 1 and "RAE_CONFIRM_WRITES" in (r.stdout + r.stderr),
           f"exit={r.returncode}")
+    # R9: --write contra PRODUCCIÓN se bloquea (sin RAE_BASE_URL, el demo
+    # apunta al host real capturado; las escrituras deben negarse a menos que
+    # el usuario asuma el riesgo con RAE_WRITES_TO_PRODUCTION=1)
+    # R9: sin RAE_BASE_URL, el destino es el host del proyecto (= su
+    # "producción" capturada): --write debe bloquearse y documentar el hatch.
+    # Limpiar el entorno heredado para que nada lo desactive.
+    env_prod = {k: v for k, v in os.environ.items() if not k.startswith("RAE_")}
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_prod)
+    check("16. demo --write a PRODUCCIÓN (sin RAE_BASE_URL): bloqueado con exit 1 + escape hatch documentado",
+          r.returncode == 1 and "bloqueado" in (r.stdout + r.stderr) and "RAE_WRITES_TO_PRODUCTION" in (r.stdout + r.stderr),
+          f"exit={r.returncode} out={(r.stdout or r.stderr)[:150]}")
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_prod)
+    check("16b. --write --yes a producción: TAMBIÉN bloqueado (el hatch no es --yes)",
+          r.returncode == 1 and "bloqueado" in (r.stdout + r.stderr) and "--yes" in (r.stdout + r.stderr),
+          f"exit={r.returncode}")
+    # 16c: el escape hatch explícito permite pasar el bloqueo (llega a la TTY y aborta ahí)
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL,
+                        env={**env_prod, "RAE_WRITES_TO_PRODUCTION": "1", "RAE_CONFIRM_WRITES": "1"})
+    # el hatch pasa el BLOQUEO: el flujo llega a ejecutar (pide TTY o corre
+    # las escrituras). El exit code final depende de la red: desde el sandbox
+    # el host real no responde, así que se acepta "sin mensaje de bloqueo" y
+    # con el listado de ESCRITURAS o el [write] en marcha.
+    out16c = r.stdout + r.stderr
+    check("16c. RAE_WRITES_TO_PRODUCTION=1 --write --yes: el hatch pasa el bloqueo (ejecuta)",
+          "bloqueado" not in out16c and ("ESCRITURAS contra" in out16c or "[write]" in out16c or "OK  " in out16c),
+          f"exit={r.returncode} out={out16c[:150]}")
     env_yes = {**os.environ, "RAE_BASE_URL": DEMO, "RAE_CONFIRM_WRITES": "1"}
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes", "--full"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_yes)
     n_ok_w = len([l for l in r.stdout.splitlines() if l.startswith("OK  ")])
@@ -221,8 +247,11 @@ def main():
     r = subprocess.run(["node", f"{WORK}/js_demo.mjs"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
     check("14. demo.mjs (JS) read-only: exit 0, escritura omitida",
           r.returncode == 0 and "omitidas" in r.stdout, (r.stdout or r.stderr)[:150])
-    r = subprocess.run(["node", f"{WORK}/js_demo.mjs", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
-    check("15. demo.mjs --write sin TTY: aborta con exit 1", r.returncode == 1 and "--yes" in r.stdout, f"exit={r.returncode}")
+    # R9: staging distinto del host del proyecto, para no chocar con el
+    # bloqueo de escrituras a producción (host del proyecto == 8901 == DEMO)
+    env_stg = {**os.environ, "RAE_BASE_URL": "http://127.0.0.1:8902"}
+    r = subprocess.run(["node", f"{WORK}/js_demo.mjs", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_stg)
+    check("15. demo.mjs --write sin TTY (staging 8902): aborta con exit 1", r.returncode == 1 and "--yes" in r.stdout, f"exit={r.returncode} out={(r.stdout or '')[:120]}")
 
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n=== E2E TYPESCRIPT v2: {passed}/{len(results)} PASAN ===")

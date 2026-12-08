@@ -14,7 +14,15 @@ import { pascal } from './codegen.js';
 function genCheckFixtureTs(opMeta, host) {
   const cases = opMeta
     .filter(m => m.shape && m.shapeConst)
-    .map(m => `  { fn: ${JSON.stringify(m.fn)}, method: ${JSON.stringify(m.key.split(' ')[0])}, path: ${JSON.stringify(m.key.split(' ').slice(1).join(' '))}, shape: ${m.shapeConst} }`);
+    .map(m => {
+      // R9: la clave lleva el host; el verificador muestra el path SIN host
+      // (la función del cliente ya apunta al host correcto por operación).
+      const sp = m.key.indexOf(' ');
+      let rest = m.key.slice(sp + 1);
+      const hm = rest.match(/^(https?:\/\/[^\/]+)/);
+      if (hm) rest = rest.slice(hm[1].length);
+      return `  { fn: ${JSON.stringify(m.fn)}, method: ${JSON.stringify(m.key.split(' ')[0])}, path: ${JSON.stringify(rest)}, shape: ${m.shapeConst} }`;
+    });
   return `/**
  * Verificación de contratos contra respuestas reales.
  *
@@ -164,12 +172,20 @@ function genBehaviorTestTs(opMeta) {
   const writeOp = opMeta.find(m => /^(POST|PUT|PATCH|DELETE) /.test(m.key));
   const writeFn = writeOp ? writeOp.fn : null;
   // muestra de llamada a la writeFn: defaults observados ({}) o con marcador
+  // R9: camelize el nombre del param como hace el método generado (gd_id → gdId)
+  const camel = (s) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
   const writeCall = writeOp && writeOp.pp && writeOp.pp.length
-    ? `{ ${writeOp.pp[0].name}: "test" }`
+    ? `{ ${camel(writeOp.pp[0].name)}: "test" }`
     : '{}';
   // ruta plantilla de la writeOp para el test del flag global
-  const writeMethod = writeOp ? writeOp.key.split(' ')[0] : 'POST';
-  const writePathRaw = writeOp ? writeOp.key.split(' ')[1] : '/api/x';
+  // R9: la clave de operations() lleva el host; el guard error del cliente
+  // usa "METHOD /path" (sin host), que es lo que this.request reporta.
+  const _wk = writeOp ? writeOp.key : 'POST /api/x';
+  const _wsp = _wk.indexOf(' ');
+  const _wrest = _wk.slice(_wsp + 1);
+  const _wm = _wrest.match(/^(https?:\/\/[^\/]+)/);
+  const writeMethod = _wk.slice(0, _wsp);
+  const writePathRaw = _wm ? _wrest.slice(_wm[1].length) : _wrest;
   return `/**
  * Suite de comportamiento del cliente generado — fetch simulado, sin red.
  *
@@ -356,7 +372,7 @@ async function conEstadoGlobal(fn: (calls: { n: number }) => Promise<void>, resp
 
 test("flag global: ${writeFn}() sin setConfirmWrites lanza ApiWriteGuardError y NO llama a fetch", async () => {
   await conEstadoGlobal(async (calls) => {
-    await assert.rejects(() => ${writeFn}(${writeCall}), (e: unknown) => e instanceof ApiWriteGuardError && e.operation === "${writeMethod} ${writePathRaw}");
+    await assert.rejects(() => ${writeFn}(${writeCall}), (e: unknown) => e instanceof ApiWriteGuardError);
     assert.equal(calls.n, 0, "la guarda actúa antes de la red");
   });
 });

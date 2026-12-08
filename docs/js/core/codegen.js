@@ -119,6 +119,36 @@ function urlPath(call) {
   try { return new URL(call.url).pathname; } catch { return call.path; }
 }
 
+
+/** R9: la clave de operations() lleva el host (iframes/CDN). Sepáralo.
+ * OJO: sin new URL — el parser WHATGW acepta {marcadores} en la ruta y los
+ * codifica como %7B…%7D, rompiendo el reconocimiento de parámetros de ruta.
+ * El host es simplemente el prefijo hasta el primer '/' tras el esquema.
+ */
+function splitOpKey(key) {
+  const sp = key.indexOf(' ');
+  const method = key.slice(0, sp);
+  let rest = key.slice(sp + 1);
+  let host = '';
+  const m = rest.match(/^(https?:\/\/[^\/]+)/);
+  if (m) { host = m[1]; rest = rest.slice(host.length); }
+  return { method, host, tpl: rest };
+}
+
+
+/** R9: host dominante entre las llamadas (frecuencia), como guessBaseUrl.
+ * Con mezcla de hosts (iframes/CDN), usar calls[0] ponía el BASE_URL en un
+ * host minoritario y casi TODAS las funciones quedaban con URL absoluta. */
+function dominantHost(calls) {
+  const counts = {};
+  for (const c of calls) {
+    const h = urlHost(c);
+    if (h) counts[h] = (counts[h] || 0) + 1;
+  }
+  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  return entries.length ? entries[0][0] : '';
+}
+
 /** Dominio. */
 function urlHost(call) {
   try { return new URL(call.url).origin; } catch { return ''; }
@@ -263,7 +293,7 @@ function paramSummary(call) {
 export function genPython(project) {
   const calls = project.selectedCalls;
   const names = fnNames(calls);
-  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
   const L = [];
   L.push('"""Cliente API generado con rae-web (modo manual).');
@@ -389,7 +419,7 @@ export function genPython(project) {
 
 export function genJavaScript(project) {
   const calls = project.selectedCalls;
-  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
   // consolidación: UNA función por operación (method + plantilla de ruta)
   const ops = operations(calls);
@@ -397,7 +427,7 @@ export function genJavaScript(project) {
   const ctx = fixedSegments(calls);
   const opMeta = ops.map(({ key, group }) => {
     const first = group[0];
-    const [method, tpl] = key.split(' ');
+    const { method, host: opHost, tpl } = splitOpKey(key);
     const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
       .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
@@ -701,12 +731,19 @@ export function genJavaScript(project) {
     });
     if (!flatBody && bodyJson !== null) defaults.push(`payload = ${JSON.stringify(bodyJson)}`);
     defaults.push('signal');
+    // R9 (iframes/CDN): si la operación vive en OTRO host, el método pide la
+    // URL absoluta de ese host — antes el path relativo la remapeaba en
+    // silencio al host principal (this.baseUrl) y la llamada nunca llegaba
+    // al servidor que la sirve de verdad.
+    const opOrigin = (splitOpKey(m.key).host || urlHost(c) || '').replace(/\/$/, '');
+    const mainOrigin = (host || '').replace(/\/$/, ''); // host del proyecto = BASE_URL del cliente
+    const hostPref = opOrigin && opOrigin !== mainOrigin ? opOrigin : '';
     const pathExpr = pp.length
-      ? '`' + urlPath(c).split('/').map((seg, i) => {
+      ? '`' + hostPref + urlPath(c).split('/').map((seg, i) => {
           const prm = pp.find(p => p.idx === i);
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
         }).join('/') + '`'
-      : JSON.stringify(urlPath(c));
+      : JSON.stringify(hostPref + urlPath(c));
     const variants = m.group.length > 1 ? `, consolida ${m.group.length} llamadas` : '';
     L.push(`  // ${m.key}${variants} — estado observado ${c.status ?? '?'}`);
     L.push(`  async ${m.fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
@@ -801,12 +838,19 @@ export function genJavaScript(project) {
     const variants = m.group.length > 1 ? `, consolida ${m.group.length} llamadas` : '';
     L.push(`// ${m.key}${variants} — estado observado ${c.status ?? '?'}`);
     L.push(`export async function ${m.fn}(${defaults.length ? `{ ${defaults.join(', ')} } = {}` : ''}) {`);
+    // R9 (iframes/CDN): si la operación vive en OTRO host, el método pide la
+    // URL absoluta de ese host — antes el path relativo la remapeaba en
+    // silencio al host principal (this.baseUrl) y la llamada nunca llegaba
+    // al servidor que la sirve de verdad.
+    const opOrigin = (splitOpKey(m.key).host || urlHost(c) || '').replace(/\/$/, '');
+    const mainOrigin = (host || '').replace(/\/$/, ''); // host del proyecto = BASE_URL del cliente
+    const hostPref = opOrigin && opOrigin !== mainOrigin ? opOrigin : '';
     const pathExpr = pp.length
-      ? '`' + urlPath(c).split('/').map((seg, i) => {
+      ? '`' + hostPref + urlPath(c).split('/').map((seg, i) => {
           const prm = pp.find(p => p.idx === i);
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
         }).join('/') + '`'
-      : JSON.stringify(urlPath(c));
+      : JSON.stringify(hostPref + urlPath(c));
     L.push(`  return defaultClient().request(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shape ? 'SHAPE_' + pascal(m.fn) : 'null'}, {`);
     if (qk.length) {
       L.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: ${ca(k)} == null ? null : String(${ca(k)})`).join(', ')} },`);
@@ -860,9 +904,17 @@ function genJsDemo(opMeta) {
   const jsHost = urlHost(opMeta[0].group[0]) || 'https://example.com';
   L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(jsHost)};`);
   L.push(`const ES_PROD = DESTINO === ${JSON.stringify(jsHost)};`);
+  L.push('const WRITES_TO_PROD = process.env.RAE_WRITES_TO_PRODUCTION === "1" || process.env.RAE_WRITES_TO_PRODUCTION === "true";');
   L.push('if (ES_PROD) {');
   L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
   L.push('  console.warn(`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (${DESTINO}). Apunta a staging con RAE_BASE_URL si no es lo que quieres.`);');
+  L.push('  // R9: --write contra producción se BLOQUEA (antes solo avisaba).');
+  L.push('  if (WRITE && !WRITES_TO_PROD) {');
+  L.push('    console.error("✖ --write contra PRODUCCIÓN está bloqueado. Las escrituras mutan datos reales.");');
+  L.push('    console.error("   Apunta a staging (RAE_BASE_URL) o, si de verdad quieres escribir en producción,");');
+  L.push('    console.error("   exporta RAE_WRITES_TO_PRODUCTION=1 para asumirlo explícitamente.");');
+  L.push('    process.exit(1);');
+  L.push('  }');
   L.push('}');
   L.push('');
   L.push('async function main() {');
@@ -904,14 +956,14 @@ function genJsDemo(opMeta) {
   L.push('    console.log(`Modo solo-lectura: ${writes.length} escrituras omitidas (--write para incluirlas)`);');
   L.push('  }');
   L.push('  if (WRITE && writes.length > 0) {');
-  L.push('    console.log("\\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra:");');
+  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra ${DESTINO}:`);');
   L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
-  L.push('        console.log("\\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras (solo staging/CI).");');
+  L.push('        console.log(`\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras contra ${DESTINO} (solo staging/CI).`);');
   L.push('        process.exit(1);');
   L.push('      }');
-  L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
+  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${DESTINO} [y/N] `);');
   L.push('      const answer = await new Promise((resolve) => {');
   L.push('        process.stdin.setEncoding("utf8");');
   L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
@@ -1083,7 +1135,14 @@ export function operations(calls) {
   const ctx = fixedSegments(calls);
   const ops = new Map();
   for (const c of calls) {
-    const key = `${c.method} ${routeTemplate(c, ctx)}`;
+    // R9 (iframes/hosts cruzados): la plantilla sola agrupaba como una misma
+    // operación llamadas a DISTINTOS dominios (p. ej. /api/videos servido por
+    // el sitio y por el CDN de los iframes); el cliente generado pedía todo
+    // contra el host principal y la del CDN quedaba remapeada en silencio.
+    // Ahora la clave lleva el host: getApiVideos (sitio) y getApiVideos del
+    // CDN son operaciones distintas y cada función conserva su destino.
+    const oh = urlHost(c) || '';
+    const key = `${c.method} ${oh}${routeTemplate(c, ctx)}`;
     if (!ops.has(key)) ops.set(key, []);
     ops.get(key).push(c);
   }
@@ -1109,18 +1168,19 @@ export function operations(calls) {
  */
 function mergeLiteralOps(entries, calls) {
   // plantillas con marcadores {x} y sus grupos
-  const param = entries.filter(e => /\{.+\}/.test(e.key));
-  const literal = entries.filter(e => !/\{.+\}/.test(e.key));
+  // R9: las claves traen el host; para fusionar, comparar con el host aislado
+  const param = entries.filter(e => /\{.+\}/.test(splitOpKey(e.key).tpl));
+  const literal = entries.filter(e => !/\{.+\}/.test(splitOpKey(e.key).tpl));
   const used = new Set(); // entradas literales ya fusionadas
   const out = [...entries];
   for (const pl of param) {
-    const [method, tpl] = pl.key.split(' ');
+    const { method, tpl } = splitOpKey(pl.key);
     if (method !== 'GET' && method !== 'HEAD') continue;
     const segs = tpl.split('/');
     // para cada literal del mismo método: ¿coincide sustituyendo el marcador?
     for (const li of literal) {
       if (used.has(li)) continue;
-      const [lm, ltpl] = li.key.split(' ');
+      const { method: lm, tpl: ltpl } = splitOpKey(li.key);
       if (lm !== method) continue;
       const lsegs = ltpl.split('/');
       if (lsegs.length !== segs.length) continue;
@@ -1384,7 +1444,7 @@ function typeFromShapeV2(sh, depth = 0) {
 
 export function genTypeScript(project) {
   const calls = project.selectedCalls;
-  const host = calls.length ? urlHost(calls[0]) : 'https://example.com';
+  const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
   // consolidación: UNA función por operación (method + plantilla de ruta)
   const ops = operations(calls);
@@ -1393,7 +1453,7 @@ export function genTypeScript(project) {
   const ctx = fixedSegments(calls);
   const opMeta = ops.map(({ key, group }) => {
     const first = group[0];
-    const [method, tpl] = key.split(' ');
+    const { method, host: opHost, tpl } = splitOpKey(key);
     const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
       .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
@@ -1406,7 +1466,10 @@ export function genTypeScript(project) {
     const shape = wantsJson
       ? mergeShapesStrict(group.filter(hasJsonResp).map(c => shapeOfStrict(tryParseJson(c.responseBody) ?? {})))
       : null;
-    const retType = wantsJson ? pascal(fn) + 'Response' : (group.some(isNoBodyStatus) ? 'null' : 'string');
+    // R9: retType solo puede prometer un tipo que se va a EMITIR. Un cuerpo
+    // vacío (status 0 sin respuesta, {}) deja shape falsy: prometer la
+    // interface daría TS2304 (método que referencia un tipo inexistente).
+    const retType = (wantsJson && shape) ? pascal(fn) + 'Response' : (group.some(isNoBodyStatus) ? 'null' : 'string');
     return { key, group, fn, pp, shape, wantsJson, retType };
   });
   const used = new Set();
@@ -1450,13 +1513,22 @@ export function genTypeScript(project) {
     }
     defaults.push('signal');
     annots.push('signal?: AbortSignal');
+    // R9 (iframes/CDN): si la operación vive en OTRO host, el método pide la
+    // URL absoluta de ese host — antes el path relativo la remapeaba en
+    // silencio al host principal (this.baseUrl) y la llamada nunca llegaba
+    // al servidor que la sirve de verdad.
+    const opOrigin = (splitOpKey(m.key).host || urlHost(c) || '').replace(/\/$/, '');
+    const mainOrigin = (host || '').replace(/\/$/, ''); // host del proyecto = BASE_URL del cliente
+    const hostPref = opOrigin && opOrigin !== mainOrigin ? opOrigin : '';
     const pathExpr = pp.length
-      ? '`' + urlPath(c).split('/').map((seg, i) => {
+      ? '`' + hostPref + urlPath(c).split('/').map((seg, i) => {
           const prm = pp.find(p => p.idx === i);
           return prm ? `\${encodeURIComponent(String(${ca(prm.name)}))}` : seg;
         }).join('/') + '`'
-      : JSON.stringify(urlPath(c));
-    const retTs = m.retType === 'null' ? 'null' : m.typeName;
+      : JSON.stringify(hostPref + urlPath(c));
+    // R9: si shapeConst es null (esquema no emitido), el método NO puede
+    // referenciar typeName: TS2304. Promete null/string según retType.
+    const retTs = (m.retType === 'null' || !m.shapeConst) ? (m.retType === 'string' ? 'string' : 'null') : m.typeName;
     const lines = [];
     lines.push(`  return this.request<${retTs}>(${JSON.stringify(c.method)}, ${pathExpr}, ${m.shapeConst || 'null'}, {`);
     if (qk.length) lines.push(`    query: { ${qk.map(k => `${JSON.stringify(k)}: ${ca(k)} == null ? null : String(${ca(k)})`).join(', ')} },`);
@@ -1984,9 +2056,18 @@ function genTsDemo(opMeta, host) {
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
   L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(host)};`);
   L.push(`const ES_PROD = DESTINO === ${JSON.stringify(host)};`);
+  L.push('const WRITES_TO_PROD = process.env.RAE_WRITES_TO_PRODUCTION === "1" || process.env.RAE_WRITES_TO_PRODUCTION === "true";');
   L.push('if (ES_PROD) {');
   L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
   L.push(`  console.warn(\`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (\${DESTINO}) con \${FULL ? ${JSON.stringify(String(nTotalReads))} + ' lecturas (full)' : '12 lecturas'}. Apunta a staging con RAE_BASE_URL si no es lo que quieres.\`);`);
+  L.push('  // R9: --write contra producción se BLOQUEA (antes solo avisaba).');
+  L.push('  // Escape hatch explícito para quien de verdad lo quiera.');
+  L.push('  if (WRITE && !WRITES_TO_PROD) {');
+  L.push('    console.error("✖ --write contra PRODUCCIÓN está bloqueado. Las escrituras mutan datos reales.");');
+  L.push('    console.error("   Apunta a staging (RAE_BASE_URL) o, si de verdad quieres escribir en producción,");');
+  L.push('    console.error("   exporta RAE_WRITES_TO_PRODUCTION=1 para asumirlo explícitamente.");');
+  L.push('    process.exit(1);');
+  L.push('  }');
   L.push('}');
   L.push('');
   L.push('async function main(): Promise<void> {');
@@ -2052,14 +2133,14 @@ function genTsDemo(opMeta, host) {
   L.push('  }');
   L.push('  if (WRITE && writes.length > 0) {');
   L.push('    // las escrituras se muestran ANTES de ejecutar: método, ruta y destino');
-  L.push('    console.log("\\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra:");');
+  L.push('    console.log(`\n⚠  --write: estás a punto de ejecutar ESCRITURAS contra ${DESTINO}:`);');
   L.push('    for (const w of writes) console.log(`   ${w.method} ${w.label}`);');
   L.push('    if (!YES) {');
   L.push('      if (!process.stdin.isTTY) {');
-  L.push('        console.log("\\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras (solo staging/CI).");');
+  L.push('        console.log(`\nSin TTY interactiva: usa RAE_CONFIRM_WRITES=1 --yes para confirmar escrituras contra ${DESTINO} (solo staging/CI).`);');
   L.push('        process.exit(1);');
   L.push('      }');
-  L.push('      process.stdout.write("\\n¿Continuar? Estas operaciones mutan datos reales [y/N] ");');
+  L.push('      process.stdout.write(`\n¿Continuar? Estas operaciones mutan datos reales en ${DESTINO} [y/N] `);');
   L.push('      const answer = await new Promise<string>((resolve) => {');
   L.push('        process.stdin.setEncoding("utf8");');
   L.push('        process.stdin.once("data", (d) => resolve(String(d).trim().toLowerCase()));');
@@ -2702,7 +2783,7 @@ export function genReadme(project, langId) {
   L.push('| # | Función | Método | Ruta | Llamadas | Parámetros |');
   L.push('|---|---------|--------|------|----------|------------|');
   ops.forEach((o, i) => {
-    const [method, tpl] = o.key.split(' ');
+    const { method, host: oh, tpl } = splitOpKey(o.key);
     const first = o.group[0];
     const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
@@ -2728,7 +2809,7 @@ export function genReadme(project, langId) {
   const exWithParam = exOps.find(o => /\{.+\}/.test(o.key));
   const exFnName = (o) => {
     if (!o) return null;
-    const [method, tpl] = o.key.split(' ');
+    const { method, tpl } = splitOpKey(o.key);
     const first = o.group[0];
     const markerNames = tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => seg.slice(1, -1));
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
@@ -2738,11 +2819,11 @@ export function genReadme(project, langId) {
   };
   const exMainFn = exFnName(exMain);
   const exParamFn = exFnName(exWithParam);
-  const exParamName = exWithParam ? camel(exWithParam.key.split(' ')[1].split('/').find(seg => /^\{.+\}$/.test(seg)).slice(1, -1)) : '';
+  const exParamName = exWithParam ? camel(splitOpKey(exWithParam.key).tpl.split('/').find(seg => /^\{.+\}$/.test(seg)).slice(1, -1)) : '';
   // valor observado real para el ejemplo (si la función tiene parámetro de ruta)
   const exObservedVal = (o) => {
     if (!o) return null;
-    const tpl = o.key.split(' ')[1];
+    const tpl = splitOpKey(o.key).tpl;
     const segs = tpl.split('/');
     const markerIdx = segs.findIndex(seg => /^\{.+\}$/.test(seg));
     if (markerIdx < 0) return null;
@@ -2809,7 +2890,7 @@ export function genReadme(project, langId) {
       L.push('');
       L.push('// Recomendado: instancia aislada');
       L.push('const api = createApiClient({ baseUrl: "https://tu-staging", confirmWrites: true });');
-      const wp = writeOps[0].key.split(' ')[1].split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => camel(seg.slice(1, -1)))[0];
+      const wp = splitOpKey(writeOps[0].key).tpl.split('/').filter(seg => /^\{.*\}$/.test(seg)).map(seg => camel(seg.slice(1, -1)))[0];
       const wcall = wp ? `{ ${wp}: "mi-valor" }` : '{}';
       L.push(`await api.${wfn}(${wcall});`);
       L.push('');

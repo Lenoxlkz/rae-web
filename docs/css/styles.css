@@ -570,3 +570,13 @@ kbd {
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* ---- R9: panel de dominios (iframes / hosts cruzados) ---- */
+.hosts-panel { margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(127,127,127,.06); }
+.hosts-panel b { display: block; font-size: .85rem; margin-bottom: 6px; }
+.hosts-panel .hosts-hint { margin: 8px 0 0; font-size: .78rem; line-height: 1.45; opacity: .85; }
+.hosts-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.host-chip { font-family: var(--mono, monospace); font-size: .74rem; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: transparent; cursor: pointer; }
+.host-chip.on { font-weight: 700; }
+.host-chip .n { opacity: .7; margin-left: 4px; }
+.call-host-badge { font-family: var(--mono, monospace); font-size: .7rem; padding: 1px 8px; border-radius: 999px; border: 1px dashed var(--border); opacity: .8; margin-left: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }

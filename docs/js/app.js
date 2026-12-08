@@ -55,6 +55,11 @@ const I18N = {
     proj_name: 'Nombre del proyecto', btn_save: 'Guardar proyecto', btn_clear: 'Limpiar todo',
     cur_title: 'Curar el tráfico', cur_hint: 'Elige qué llamadas se convierten en funciones de tu cliente',
     cur_filter_ph: 'Filtrar por texto…', btn_all: 'Todas', btn_none: 'Ninguna', btn_api_only: 'Solo API',
+    hosts_title: 'Dominios en el tráfico',
+    hosts_hint: 'Las webs ocultan peticiones en iframes o servidores externos: si un dominio sirve datos que ves en la página, marca también sus llamadas — rae genera una función por dominio y cada una apunta a su servidor real.',
+    host_badge: host => `otro dominio: ${host}`,
+    toast_api_other_hosts: (n, hosts) => `Solo API marcó ${n} llamadas, pero hay ${hosts} de otros dominios (iframes/servidores externos) que NO calzan el filtro. Si la web reproduce contenido (vídeo, capítulos) desde otros dominios, marca también esas llamadas: el cliente generado apuntará a cada servidor real.`,
+    toast_api_single_host: 'Solo API aplicado. Todo el tráfico es del mismo dominio.',
     gen_title: 'Generar el cliente', gen_hint: 'Elige lenguaje y descarga el código',
     gen_lang: 'Lenguaje de salida', btn_gen: 'Generar código',
     out_title: 'Resultado', out_hint: 'Copia o descarga tus archivos',
@@ -133,6 +138,11 @@ const I18N = {
     proj_name: 'Project name', btn_save: 'Save project', btn_clear: 'Clear all',
     cur_title: 'Curate the traffic', cur_hint: 'Choose which calls become functions in your client',
     cur_filter_ph: 'Filter by text…', btn_all: 'All', btn_none: 'None', btn_api_only: 'API only',
+    hosts_title: 'Domains in the traffic',
+    hosts_hint: 'Websites hide requests in iframes or external servers: if a domain serves data you see on the page, check its calls too — rae generates one function per domain and each one targets its real server.',
+    host_badge: host => `other domain: ${host}`,
+    toast_api_other_hosts: (n, hosts) => `API only checked ${n} calls, but ${hosts} from other domains (iframes/external servers) do NOT match the filter. If the site plays content (video, chapters) from other domains, check those calls too: the generated client will target each real server.`,
+    toast_api_single_host: 'API only applied. All traffic is from the same domain.',
     gen_title: 'Generate the client', gen_hint: 'Pick a language and download the code',
     gen_lang: 'Output language', btn_gen: 'Generate code',
     out_title: 'Result', out_hint: 'Copy or download your files',
@@ -286,11 +296,45 @@ function callFilterRe() {
   try { return new RegExp(raw, 'i'); } catch { return /./; }
 }
 
+/** R9: dominios presentes en el tráfico (iframes/CDN/external). */
+function hostCounts() {
+  const counts = new Map();
+  for (const c of state.project.calls) {
+    try { const h = new URL(c.url).host; counts.set(h, (counts.get(h) || 0) + 1); } catch {}
+  }
+  return counts;
+}
+
+/** R9: chips por dominio con conteo; pulsar uno selecciona SOLO ese dominio. */
+function renderHostsPanel() {
+  const panel = $('#hosts-panel');
+  if (!panel) return;
+  const counts = hostCounts();
+  if (counts.size < 2) { panel.hidden = true; return; } // un solo dominio: nada que avisar
+  panel.hidden = false;
+  const chips = $('#hosts-chips');
+  chips.innerHTML = '';
+  for (const [h, n] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
+    const b = document.createElement('button');
+    b.className = 'host-chip' + (state.project.calls.some(c => c.selected && (() => { try { return new URL(c.url).host === h; } catch { return false; } })()) ? ' on' : '');
+    b.innerHTML = `${escapeHtml(h)}<span class="n">${n}</span>`;
+    b.title = state.lang === 'es' ? 'Marcar solo las llamadas de este dominio' : 'Check only this domain\'s calls';
+    b.addEventListener('click', () => {
+      state.project.calls.forEach(c => {
+        try { c.selected = new URL(c.url).host === h; } catch { c.selected = false; }
+      });
+      renderCalls();
+    });
+    chips.appendChild(b);
+  }
+}
+
 function renderCalls() {
   const list = $('#calls-list');
   const filter = ($('#call-filter').value || '').toLowerCase();
   const apiRe = callFilterRe();
   list.innerHTML = '';
+  renderHostsPanel();
   if (!state.project.calls.length) {
     list.innerHTML = `<div class="cap-status">${t('empty_calls')}</div>`;
     return;
@@ -302,11 +346,18 @@ function renderCalls() {
     const sc = c.status ?? 0;
     const scClass = sc >= 500 ? 's5' : sc >= 400 ? 's4' : sc >= 300 ? 's3' : 's2';
     const mClass = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(c.method) ? c.method : 'OTHER';
+    // R9: badge de dominio en las llamadas de OTRO host (iframes/CDN)
+    let hostBadge = '';
+    try {
+      const h = new URL(c.url).host;
+      const dom = [...hostCounts().entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      if (dom && h !== dom) hostBadge = `<span class="call-host-badge">${escapeHtml(t('host_badge')(h))}</span>`;
+    } catch {}
     item.innerHTML = `
       <div class="call-row">
         <div class="call-check">${c.selected ? '✓' : ''}</div>
         <span class="method ${mClass}">${escapeHtml(c.method)}</span>
-        <span class="call-path">${escapeHtml(c.path)}</span>
+        <span class="call-path">${escapeHtml(c.path)}</span>${hostBadge}
         <span class="call-status ${scClass}">${escapeHtml(c.status ?? '?')}</span>
       </div>
       <div class="call-detail">
@@ -1015,6 +1066,17 @@ function bindEvents() {
     const re = callFilterRe();
     state.project.calls.forEach(c => c.selected = re.test(c.url));
     renderCalls();
+    // R9: el filtro Solo API no ve las peticiones que la web hace desde OTROS
+    // dominios (iframes, servidores de medios): avisar en vez de descartarlas
+    // en silencio — el usuario decide si marcarlas también.
+    const outCalls = state.project.calls.filter(c => !c.selected);
+    if (outCalls.length) {
+      const outHosts = new Set();
+      for (const c of outCalls) { try { outHosts.add(new URL(c.url).host); } catch {} }
+      toast(t('toast_api_other_hosts')(state.project.calls.filter(c => c.selected).length, [...outHosts].join(', ')), 'warn');
+    } else {
+      toast(t('toast_api_single_host'), 'ok');
+    }
   });
   // generación
   $('#btn-generate').addEventListener('click', generate);
