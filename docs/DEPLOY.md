@@ -154,6 +154,8 @@ Y lo más importante: **capturar una web ya no requiere DevTools ni PC** — pon
 
 > **Actualizar en el futuro:** si el proyecto original mejora, en tu fork pulsa **Sync fork** en GitHub, y Render volverá a construir automáticamente. Nada más.
 
+> **Caché de la web (importante si sincronizas cambios de la web):** la web es una PWA con *service worker* (`docs/sw.js`) que guarda los archivos en una caché local para funcionar offline. Esa caché se llama `rae-web-vNN` y el SW solo la renueva cuando el **número de versión sube**. Si un cambio toca un archivo de la lista `ASSETS` de `sw.js` (por ejemplo `js/core/codegen.js`, el generador), la persona que hace el commit **debe elevar `rae-web-vNN` en el mismo commit**. Sin ese cambio de número, los navegadores que ya visitaron la web se quedan con la versión vieja de la caché aunque el servidor ya sirva la nueva: en la práctica, "no funciona pero el deploy está al día". Pasó entre la revisión 6 y la 10 de este repo (cambios en `codegen.js` sin bump de caché) y es la primera cosa que hay que revisar cuando alguien reporte que la web no refleja los últimos cambios.
+
 ---
 
 ## Problemas comunes en Render y qué hacer

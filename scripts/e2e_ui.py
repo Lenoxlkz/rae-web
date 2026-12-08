@@ -222,6 +222,30 @@ def main():
         # errores JS acumulados al final
         check("16. cero errores de consola en todo el flujo", not errors, "; ".join(errors[:3]))
 
+        # ---- service worker: bump de caché (rev10) ----
+        # la web registra sw.js (cache-first): si el número de caché no sube
+        # al cambiar un asset (codegen.js cambió en rev9/rev10), los
+        # navegadores instalados se quedan con la versión vieja.
+        page.wait_for_timeout(800)  # registrar + instalar
+        sw_ok = page.evaluate("""async () => {
+          const reg = await navigator.serviceWorker.ready;
+          const keys = await caches.keys();
+          const active = reg.active && reg.active.state;
+          const codegen = await (await caches.match('js/core/codegen.js')).text();
+          return {
+            keys,
+            active,
+            hasV12: keys.includes('rae-web-v12'),
+            oldGone: !keys.some(k => k !== 'rae-web-v12' && k.startsWith('rae-web-v')),
+            codegenRev10: codegen.includes('ApiHostError'),
+          };
+        }""")
+        check("21. SW activo con caché rae-web-v12 (bump de la rev10)",
+              sw_ok.get("hasV12") and sw_ok.get("oldGone") and sw_ok.get("active") == "activated",
+              f"keys={sw_ok.get('keys')} active={sw_ok.get('active')}")
+        check("22. el codegen.js servido desde la caché ES la rev10 (ApiHostError dentro)",
+              sw_ok.get("codegenRev10"), "el generador cacheado no lleva la rev10")
+
         browser.close()
     httpd.shutdown()
 
