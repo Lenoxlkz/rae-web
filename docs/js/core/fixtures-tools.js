@@ -27,8 +27,9 @@ function genCheckFixtureTs(opMeta, host) {
  * y valídalas aquí antes de confiar en los tipos.
  *
  * Sale con exit 0 si todos los contratos cuadran; exit 1 si algún campo
- * REQUERIDO falta o tiene tipo incompatible, o si un unknown llega con
- * valor (aviso, no error, salvo con --strict-unknown).
+ * REQUERIDO falta o tiene tipo incompatible, si un unknown llega con valor
+ * (--strict-unknown), o si una verificación EN VIVO falla o no obtiene
+ * respuesta: un fallo de red nunca se oculta como éxito.
  */
 import process from "node:process";
 import { readFileSync } from "node:fs";
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
   const strictUnknown = args.includes("--strict-unknown");
   const files = args.filter(a => !a.startsWith("--"));
   const reports: Report[] = [];
+  let bad = 0;
 
   if (files.length) {
     for (const f of files) {
@@ -100,19 +102,31 @@ async function main(): Promise<void> {
     // apunta a staging/local sin tocar código, igual que el demo
     if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);
     const call: Record<string, () => Promise<unknown>> = {
-      ${opMeta.filter(m => m.shape).map(m => `${JSON.stringify(m.fn)}: () => ${m.fn}().then(r => r, () => null)`).join(',\n      ')}
+      ${opMeta.filter(m => m.shape).map(m => `${JSON.stringify(m.fn)}: () => ${m.fn}()`).join(',\n      ')}
     };
     for (const op of reads) {
-      const body = call[op.fn] ? await call[op.fn]() : null;
+      // R8: los errores de la petición NO se tragan: una verificación en vivo
+      // fallida es un fallo del reporte (exit 1), no un WARN que sale en 0.
+      let body: unknown;
+      try {
+        body = call[op.fn] ? await call[op.fn]() : undefined;
+      } catch (err) {
+        const msg = err instanceof Error ? \`\${err.name}: \${err.message}\` : String(err);
+        console.log(\`FAIL \${op.fn}\`);
+        console.log(\`     en vivo: \${msg}\`);
+        bad++;
+        continue;
+      }
       if (body === null || body === undefined) {
-        console.warn(\`WARN \${op.fn}: sin respuesta (¿offline? guarda fixtures y pásalos como argumento)\`);
+        console.log(\`FAIL \${op.fn}\`);
+        console.log(\`     en vivo: sin respuesta\`);
+        bad++;
         continue;
       }
       reports.push(checkOne(op.fn, body));
     }
   }
 
-  let bad = 0;
   for (const r of reports) {
     if (r.issues.length) {
       bad++;
@@ -483,6 +497,7 @@ const args = process.argv.slice(2);
 const strictUnknown = args.includes("--strict-unknown");
 const files = args.filter(a => !a.startsWith("--"));
 const reports = [];
+let bad = 0;
 
 if (files.length) {
   for (const f of files) {
@@ -505,19 +520,31 @@ if (files.length) {
   // apunta a staging/local sin tocar código, igual que el demo
   if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);
   const call = {
-    ${opMeta.filter(m => m.shape).map(m => `${JSON.stringify(m.fn)}: () => ${m.fn}().then(r => r, () => null)`).join(',\n    ')}
+    ${opMeta.filter(m => m.shape).map(m => `${JSON.stringify(m.fn)}: () => ${m.fn}()`).join(',\n    ')}
   };
   for (const op of reads) {
-    const body = call[op.fn] ? await call[op.fn]() : null;
+    // R8: los errores de la petición NO se tragan: una verificación en vivo
+    // fallida es un fallo del reporte (exit 1), no un WARN que sale en 0.
+    let body;
+    try {
+      body = call[op.fn] ? await call[op.fn]() : undefined;
+    } catch (err) {
+      const msg = err instanceof Error ? \`\${err.name}: \${err.message}\` : String(err);
+      console.log(\`FAIL \${op.fn}\`);
+      console.log(\`     en vivo: \${msg}\`);
+      bad++;
+      continue;
+    }
     if (body === null || body === undefined) {
-      console.warn(\`WARN \${op.fn}: sin respuesta (¿offline? guarda fixtures y pásalos como argumento)\`);
+      console.log(\`FAIL \${op.fn}\`);
+      console.log(\`     en vivo: sin respuesta\`);
+      bad++;
       continue;
     }
     reports.push(checkOne(op.fn, body));
   }
 }
 
-let bad = 0;
 for (const r of reports) {
   if (r.issues.length) {
     bad++;

@@ -1233,3 +1233,74 @@ test('R7-2: README genera sección Escrituras y guarda con tabla, ejemplo y nota
   const r2 = genReadme(p2, 'typescript')[0].content;
   assert.ok(!r2.includes('## Escrituras y guarda'), 'sin sección si no hay escrituras');
 });
+
+
+/* -------- Revisión 8: diagnóstico que no oculta fallos + smoke corto -------- */
+
+const mkCall = (m, u, body) => new HttpCall({
+  method: m, url: 'https://a.dev' + u, status: m === 'POST' ? 204 : 200,
+  requestBody: body ? JSON.stringify(body) : undefined, requestBodyType: body ? 'json' : undefined,
+  mimeType: 'application/json', responseBody: m === 'POST' ? '' : JSON.stringify({ ok: true }),
+});
+
+test('R8-1: check_fixture en vivo NO traga errores — fallo de red = FAIL + exit 1', async () => {
+  const p = new Project({ name: 'T', calls: [mkCall('GET', '/api/x')] });
+  const files = GENERATORS.typescript.gen(p);
+  const cf = files.find(f => f.name === 'check_fixture.ts').content;
+  // el generador ya no convierte errores en null
+  assert.ok(!cf.includes('.then(r => r, () => null)'), 'no debe tragar errores con .then(onRejected)');
+  assert.ok(cf.includes('catch (err)'), 'conserva el error en catch');
+  assert.ok(/bad\+\+[\s\S]{0,200}continue/.test(cf), 'cuenta el fallo y sigue');
+  // ejecución real contra un puerto cerrado: exit 1
+  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync('/tmp/rae-r8-');
+  for (const f of files.filter(f => f.name.endsWith('.ts'))) writeFileSync(join(dir, f.name), f.content);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 't', type: 'module', devDependencies: { tsx: '^4' } }));
+  const npm = spawnSync('npm', ['install', '--no-fund', '--no-audit', '--silent'], { cwd: dir, encoding: 'utf-8', timeout: 180000 });
+  assert.equal(npm.status, 0, 'npm install');
+  const t = spawnSync('npx', ['tsx', 'check_fixture.ts'], {
+    cwd: dir, encoding: 'utf-8', timeout: 120000,
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, RAE_BASE_URL: 'http://127.0.0.1:59999' },
+  });
+  const so = t.stdout + t.stderr;
+  assert.ok(/FAIL getApi[A-Za-z]+/.test(so), 'reporta FAIL por op: ' + so.slice(0, 200));
+  assert.ok(so.includes('en vivo:'), 'muestra el error de red');
+  assert.notEqual(t.status, 0, 'exit code distinto de cero cuando falla la verificación en vivo');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('R8-2: demo corto por defecto, --full completo, aviso sin RAE_BASE_URL', () => {
+  // proyecto con una lectura de {manga} observada con 5 valores distintos → 5 variantes
+  const calls = [mkCall('GET', '/api/x'), mkCall('GET', '/api/mangas/a'), mkCall('GET', '/api/mangas/b'),
+    mkCall('GET', '/api/mangas/c'), mkCall('GET', '/api/mangas/d'), mkCall('GET', '/api/mangas/e')];
+  const p = new Project({ name: 'T', calls });
+  const files = GENERATORS.typescript.gen(p);
+  const demo = files.find(f => f.name === 'demo.ts').content;
+  assert.ok(demo.includes('const FULL = process.argv.includes("--full");'), 'flag --full');
+  assert.ok(demo.includes('const MAX_SMOKE = 12;'), 'tope del smoke corto');
+  assert.ok(/if \(!FULL && plan\.length > MAX_SMOKE\)/.test(demo), 'recorta solo si !FULL');
+  assert.ok(demo.includes('Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN'), 'aviso de producción');
+  // con 5 lecturas < 12 no recorta: --full y corto coinciden aquí; el recorte
+  // real se verificó contra el HAR (53 lecturas → 11 en corto). Este test
+  // asegura que el mecanismo existe y el flag invierte el criterio.
+  assert.ok(/console\.warn\(\`⚠ Sin RAE_BASE_URL/.test(demo), 'warn visible');
+});
+
+test('R8-3: la variante MJS de check_fixture tampoco traga errores', () => {
+  const p = new Project({ name: 'T', calls: [mkCall('GET', '/api/x')] });
+  const files = GENERATORS.javascript.gen(p);
+  const cf = files.find(f => f.name === 'check_fixture.mjs').content;
+  assert.ok(!cf.includes('.then(r => r, () => null)'), 'sin .then(onRejected)');
+  assert.ok(/let bad = 0;[\s\S]*catch \(err\)/.test(cf), 'bad y catch presentes');
+  assert.ok(cf.includes('en vivo:'), 'reporta el error en vivo');
+});
+
+test('R8-4: test_local endurecido: asserts de forma, no () => true', async () => {
+  const fs = await import('node:fs');
+  const tl = fs.readFileSync('/home/z/my-project/scripts/test_local.ts', 'utf-8');
+  assert.ok(!tl.includes(", () => true"), 'sin comprobaciones que aceptan cualquier resultado');
+  assert.ok(tl.includes('Array.isArray'), 'comprueba la forma de reactions []');
+  assert.ok(/r3.{0,20}=== 5/.test(tl), 'comprueba el valor del objeto reactions');
+  assert.ok(tl.includes('v instanceof ApiValidationError'), 'sigue verificando el error de contrato');
+});

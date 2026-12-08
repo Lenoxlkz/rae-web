@@ -847,6 +847,9 @@ function genJsDemo(opMeta) {
   L.push(`import { setBaseUrl, setConfirmWrites, ${opMeta.map(m => m.fn).join(', ')} } from "./api_client.mjs";`);
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
+  L.push('// R8: smoke corto por defecto; --full recorre todas las lecturas observadas.');
+  L.push('const FULL = process.argv.includes("--full");');
+  L.push('const MAX_SMOKE = 12; // lecturas del smoke corto (equilibrio cobertura/tráfico)');
   L.push('// --yes solo con confirmación de entorno: evita mutar producción por accidente');
   L.push('const YES = process.argv.includes("--yes") && (process.env.RAE_CONFIRM_WRITES === "1" || process.env.RAE_CONFIRM_WRITES === "true");');
   L.push('if (process.argv.includes("--yes") && !YES) {');
@@ -854,6 +857,13 @@ function genJsDemo(opMeta) {
   L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
+  const jsHost = urlHost(opMeta[0].group[0]) || 'https://example.com';
+  L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(jsHost)};`);
+  L.push(`const ES_PROD = DESTINO === ${JSON.stringify(jsHost)};`);
+  L.push('if (ES_PROD) {');
+  L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
+  L.push('  console.warn(`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (${DESTINO}). Apunta a staging con RAE_BASE_URL si no es lo que quieres.`);');
+  L.push('}');
   L.push('');
   L.push('async function main() {');
   L.push('  const endpoints = [');
@@ -871,12 +881,26 @@ function genJsDemo(opMeta) {
     if (flatBody) for (const k of Object.keys(flatBody)) parts.push(`${ca(k)}: ${JSON.stringify(flatBody[k])}`);
     const call = parts.length ? `${m.fn}({ ${parts.join(', ')} })` : `${m.fn}()`;
     const write = c.method !== 'GET' && c.method !== 'HEAD';
-    L.push(`  { label: ${JSON.stringify(m.key)}, write: ${write}, invoke: () => ${call} },`);
+    L.push(`  { label: ${JSON.stringify(m.key)}, write: ${write}, fn: ${JSON.stringify(m.fn)}, invoke: () => ${call} },`);
   }
   L.push('  ];');
   L.push('  const writes = endpoints.filter((e) => e.write);');
   L.push('  let plan = endpoints.filter((e) => !e.write);');
-  L.push('  if (!WRITE && writes.length > 0) {');
+  L.push('  // R8: smoke corto por defecto: una lectura por operación, máx. MAX_SMOKE.');
+  L.push('  // --full recorre todas las variantes observadas de cada operación.');
+  L.push('  if (!FULL && plan.length > MAX_SMOKE) {');
+  L.push('    const vistos = new Set();');
+  L.push('    const corto = [];');
+  L.push('    for (const e of plan) {');
+  L.push('      const base = e.fn; // R8: una lectura por operación, no por variantes de ruta');
+  L.push('      if (vistos.has(base)) continue;');
+  L.push('      vistos.add(base);');
+  L.push('      corto.push(e);');
+  L.push('      if (corto.length >= MAX_SMOKE) break;');
+  L.push('    }');
+  L.push(`    console.log(\`Smoke corto: \${corto.length}/\${plan.length} lecturas (usa --full para las \${plan.length})\`);`);
+  L.push('    plan = corto;');
+  L.push('  }'); L.push('  if (!WRITE && writes.length > 0) {');
   L.push('    console.log(`Modo solo-lectura: ${writes.length} escrituras omitidas (--write para incluirlas)`);');
   L.push('  }');
   L.push('  if (WRITE && writes.length > 0) {');
@@ -1897,6 +1921,26 @@ export function genTypeScript(project) {
 
 /** Demo seguro: solo lectura por defecto; --write con confirmación explícita. */
 function genTsDemo(opMeta, host) {
+  // R8: total de entradas de LECTURA que el loop de abajo emitiría (una por
+  // valor observado del primer marcador de ruta), para el docstring, el aviso
+  // de producción y el mensaje del smoke corto.
+  let nTotalReads = 0;
+  for (const m of opMeta) {
+    const c = m.group[0];
+    if (!['GET', 'HEAD'].includes(c.method)) continue;
+    let variants = 1;
+    if (m.pp.length) {
+      const seen = new Set();
+      const markerIdx = m.pp[0].idx;
+      for (const g of m.group) {
+        const seg = urlPath(g).split('/')[markerIdx];
+        const val = seg ? decodeURIComponent(seg) : null;
+        if (val && !seen.has(val)) seen.add(val);
+      }
+      variants = seen.size || 1;
+    }
+    nTotalReads += variants;
+  }
   const L = [];
   L.push('/**');
   L.push(' * Smoke test del cliente generado.');
@@ -1905,7 +1949,8 @@ function genTsDemo(opMeta, host) {
   L.push(' * PUT/DELETE/PATCH), para poder lanzarlo contra cualquier entorno sin');
   L.push(' * efectos secundarios.');
   L.push(' *');
-  L.push(' *   npm run demo            → solo GET/HEAD, pausa de 300 ms entre llamadas');
+  L.push(' *   npm run demo            → corto por defecto (máx. 12 lecturas de');
+  L.push(' *                            ' + nTotalReads + '); --full recorre todas');
   L.push(' *   npm run demo:write      → incluye escrituras, PIDE CONFIRMACIÓN');
   L.push(' *                            interactiva con el listado y la URL destino;');
   L.push(' *                            usa staging: los POST usan los valores');
@@ -1927,6 +1972,9 @@ function genTsDemo(opMeta, host) {
   L.push('} from "./api_client.js";');
   L.push('');
   L.push('const WRITE = process.argv.includes("--write");');
+  L.push('// R8: smoke corto por defecto. --full recorre TODAS las ' + nTotalReads + ' lecturas observadas.');
+  L.push('const FULL = process.argv.includes("--full");');
+  L.push('const MAX_SMOKE = 12; // lecturas del smoke corto (equilibrio cobertura/tráfico)');
   L.push('// --yes solo con confirmación de entorno: evita mutar producción por accidente');
   L.push('const YES = process.argv.includes("--yes") && (process.env.RAE_CONFIRM_WRITES === "1" || process.env.RAE_CONFIRM_WRITES === "true");');
   L.push('if (process.argv.includes("--yes") && !YES) {');
@@ -1934,9 +1982,15 @@ function genTsDemo(opMeta, host) {
   L.push('}');
   L.push('// RAE_BASE_URL: apunta el smoke test a staging/local sin tocar el código');
   L.push('if (process.env.RAE_BASE_URL) setBaseUrl(process.env.RAE_BASE_URL);');
+  L.push(`const DESTINO = process.env.RAE_BASE_URL || ${JSON.stringify(host)};`);
+  L.push(`const ES_PROD = DESTINO === ${JSON.stringify(host)};`);
+  L.push('if (ES_PROD) {');
+  L.push('  // R8: sin RAE_BASE_URL el smoke va al host de producción: avisar y no recorrer todo');
+  L.push(`  console.warn(\`⚠ Sin RAE_BASE_URL, el smoke test va a PRODUCCIÓN (\${DESTINO}) con \${FULL ? ${JSON.stringify(String(nTotalReads))} + ' lecturas (full)' : '12 lecturas'}. Apunta a staging con RAE_BASE_URL si no es lo que quieres.\`);`);
+  L.push('}');
   L.push('');
   L.push('async function main(): Promise<void> {');
-  L.push('  const endpoints: Array<{ method: string; label: string; write: boolean; invoke: () => Promise<unknown> }> = [');
+  L.push('  const endpoints: Array<{ method: string; label: string; write: boolean; fn: string; invoke: () => Promise<unknown> }> = [');
   for (const m of opMeta) {
     const c = m.group[0];
     const pp = m.pp;
@@ -1972,12 +2026,27 @@ function genTsDemo(opMeta, host) {
       for (const p of pp.slice(1)) vparts.push(`${ca(p.name)}: ${JSON.stringify(p.value)}`);
       const call = vparts.length ? `${m.fn}({ ${vparts.join(', ')} })` : `${m.fn}()`;
       const label = pp.length && val ? `${m.key.replace(`{${pp[0].name}}`, String(val))}` : m.key;
-      L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(label)}, write: ${write}, invoke: () => ${call} },`);
+      L.push(`    { method: ${JSON.stringify(c.method)}, label: ${JSON.stringify(label)}, write: ${write}, fn: ${JSON.stringify(m.fn)}, invoke: () => ${call} },`);
     }
   }
   L.push('  ];');
   L.push('  const writes = endpoints.filter((e) => e.write);');
   L.push('  let plan = endpoints.filter((e) => !e.write);');
+  L.push('  // R8: smoke corto por defecto: una lectura por operación, máx. MAX_SMOKE.');
+  L.push('  // --full recorre todas las variantes observadas de cada operación.');
+  L.push('  if (!FULL && plan.length > MAX_SMOKE) {');
+  L.push('    const vistos = new Set<string>();');
+  L.push('    const corto: typeof plan = [];');
+  L.push('    for (const e of plan) {');
+  L.push('      const base = e.fn; // R8: una lectura por operación, no por variantes de ruta');
+  L.push('      if (vistos.has(base)) continue;');
+  L.push('      vistos.add(base);');
+  L.push('      corto.push(e);');
+  L.push('      if (corto.length >= MAX_SMOKE) break;');
+  L.push('    }');
+  L.push(`    console.log(\`Smoke corto: \${corto.length}/\${plan.length} lecturas (usa --full para las \${plan.length})\`);`);
+  L.push('    plan = corto;');
+  L.push('  }');
   L.push('  if (!WRITE && writes.length > 0) {');
   L.push('    console.log(`Modo solo-lectura: ${writes.length} operación(es) de escritura omitidas (usa --write para incluirlas)`);');
   L.push('  }');

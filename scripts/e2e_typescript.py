@@ -168,9 +168,18 @@ def main():
     r = subprocess.run(["node", f"{WORK}/demo.js"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
     n_ok = len([l for l in r.stdout.splitlines() if l.startswith("OK  ")])
     n_fail = len([l for l in r.stdout.splitlines() if l.startswith("FAIL ")])
-    check("11. demo read-only: 16 GET OK, 2 POST omitidos, exit 0",
-          r.returncode == 0 and n_ok >= 16 and n_fail == 0 and "omitidas" in r.stdout,
+    check("11. demo read-only (smoke corto): GETs OK, 2 POST omitidos, exit 0",
+          r.returncode == 0 and n_ok >= 8 and n_fail == 0 and "omitidas" in r.stdout,
           f"ok={n_ok} fail={n_fail} exit={r.returncode}")
+    # R8: --full recorre todas las lecturas; sin RAE_BASE_URL avisa de producción
+    r_full = subprocess.run(["node", f"{WORK}/demo.js", "--full"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
+    n_ok_full = len([l for l in r_full.stdout.splitlines() if l.startswith("OK  ")])
+    check("11b. demo --full: todas las lecturas (>= corto) y aviso sin RAE_BASE_URL",
+          r_full.returncode == 0 and n_ok_full >= n_ok and "PRODUCCIÓN" in subprocess.run(
+              ["node", f"{WORK}/demo.js"], capture_output=True, text=True, timeout=60,
+              cwd=WORK, stdin=subprocess.DEVNULL,
+              env={**os.environ, "RAE_BASE_URL": ""}).stderr,
+          f"corto={n_ok} full={n_ok_full}")
     r = subprocess.run(["node", f"{WORK}/demo.js", "--write"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env)
     check("12. demo --write SIN TTY: lista las escrituras y aborta (exit 1)",
           r.returncode == 1 and "--yes" in r.stdout and "ESCRITURAS" in r.stdout,
@@ -181,10 +190,10 @@ def main():
           r.returncode == 1 and "RAE_CONFIRM_WRITES" in (r.stdout + r.stderr),
           f"exit={r.returncode}")
     env_yes = {**os.environ, "RAE_BASE_URL": DEMO, "RAE_CONFIRM_WRITES": "1"}
-    r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_yes)
+    r = subprocess.run(["node", f"{WORK}/demo.js", "--write", "--yes", "--full"], capture_output=True, text=True, timeout=120, cwd=WORK, stdin=subprocess.DEVNULL, env=env_yes)
     n_ok_w = len([l for l in r.stdout.splitlines() if l.startswith("OK  ")])
     has_write = any("[write]" in l for l in r.stdout.splitlines())
-    check("13b. demo --write --yes CON RAE_CONFIRM_WRITES=1: 18 ops incl. los 2 POST, exit 0",
+    check("13b. demo --write --yes --full CON RAE_CONFIRM_WRITES=1: 18 ops incl. los 2 POST, exit 0",
           r.returncode == 0 and n_ok_w >= 18 and has_write,
           f"ok={n_ok_w} exit={r.returncode}")
 
