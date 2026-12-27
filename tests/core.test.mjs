@@ -1209,8 +1209,11 @@ test('R7-1: suite con 18 pruebas — flag global, independencia instancia/global
   // NODE_OPTIONS heredado haría que node:test se ejecute recursivamente dentro
   // de este test: se limpia el entorno para que la suite hija corra standalone
   const t = spawnSync('npx', ['tsx', '--test', 'client_behavior.test.ts'], { cwd: dir, encoding: 'utf-8', timeout: 180000, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
-  assert.ok((t.stdout + t.stderr).includes('ℹ pass 18'), '18/18 en verde: ' + (t.stdout + t.stderr).slice(-400));
-  assert.ok((t.stdout + t.stderr).includes('ℹ fail 0'), 'cero fallos');
+  // Node 22 reporta TAP («# pass 18») y Node 24 spec («ℹ pass 18»): aceptar ambos
+  const outSuite = t.stdout + t.stderr;
+  assert.equal(t.status, 0, 'suite hija exit 0: ' + outSuite.slice(-400));
+  assert.ok(/(?:ℹ|#) pass 18/.test(outSuite), '18/18 en verde: ' + outSuite.slice(-400));
+  assert.ok(/(?:ℹ|#) fail 0/.test(outSuite), 'cero fallos');
   rmSync(dir, { recursive: true, force: true });
 });
 
