@@ -173,7 +173,7 @@ export function parseCurl(text) {
   if (Object.keys(cookies).length && !headers['Cookie']) {
     headers['Cookie'] = Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
   }
-  res.calls.push(call);
+  res.calls.push(new HttpCall(call.toJSON()));
   return res;
 }
 
@@ -246,7 +246,7 @@ export function parseHar(textOrObj) {
       call.durationMs = e.time ?? null;
       // Preseleccionar llamadas útiles
       call.selected = call.isUseful && !/\.js$|\.css$|\.html?$/i.test(call.path);
-      res.calls.push(call);
+      res.calls.push(new HttpCall(call.toJSON()));
     } catch (err) {
       res.warnings.push(`Entrada HAR omitida: ${err.message}`);
     }
@@ -255,7 +255,7 @@ export function parseHar(textOrObj) {
   return res;
 }
 
-/** Importa un array plano de llamadas (formato interno / API del servidor). */
+/** Importa un array plano de llamadas (formato interno). */
 export function parseCallsArray(obj) {
   const res = new ParseResult();
   const arr = Array.isArray(obj) ? obj : obj?.calls;

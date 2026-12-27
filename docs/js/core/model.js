@@ -3,6 +3,7 @@
  * Modelo de datos compartido: HttpCall, Project, Capture.
  * Todo el pipeline trabaja sobre esta estructura única.
  */
+import { sanitizeCallData, sanitizeProjectData } from './sanitize.js';
 
 /** Convierte un valor a string segura para plantillas. */
 export function s(v) {
@@ -22,7 +23,8 @@ export function safeName(text, fallback = 'item') {
  * Campos base según HAR 1.2; `selected` y `endpointName` son de curación manual.
  */
 export class HttpCall {
-  constructor(data = {}) {
+  constructor(rawData = {}) {
+    const data = sanitizeCallData(rawData);
     this.id = data.id || `c${Math.random().toString(36).slice(2, 9)}`;
     // S-4: el method se fuerza a mayúsculas y se SANEA a [A-Z]: un HAR
     // malicioso con '<img onerror=…' o entidades numéricas en el method no
@@ -44,6 +46,7 @@ export class HttpCall {
     this.selected = data.selected !== false;      // por defecto seleccionada
     this.endpointName = data.endpointName || '';  // nombre curado por el usuario
     this.notes = data.notes || '';
+    this.flow = data.flow || '';
   }
 
   /** URL sin query string. */
@@ -76,15 +79,15 @@ export class HttpCall {
   }
 
   toJSON() {
-    return {
+    return sanitizeCallData({
       id: this.id, method: this.method, url: this.url, status: this.status,
       headers: this.headers, query: this.query, cookies: this.cookies,
       requestBody: this.requestBody, requestBodyType: this.requestBodyType,
       responseBody: this.responseBody, responseBodyType: this.responseBodyType,
       responseHeaders: this.responseHeaders, mimeType: this.mimeType,
       startedAt: this.startedAt, durationMs: this.durationMs,
-      selected: this.selected, endpointName: this.endpointName, notes: this.notes,
-    };
+      selected: this.selected, endpointName: this.endpointName, notes: this.notes, flow: this.flow,
+    });
   }
 }
 
@@ -106,13 +109,14 @@ export function bodyTypeFromMime(mime) {
 
 /** Proyecto: nombre + llamadas curadas + metadatos de origen. */
 export class Project {
-  constructor(data = {}) {
+  constructor(rawData = {}) {
+    const data = sanitizeProjectData(rawData);
     this.id = data.id || `p${Date.now().toString(36)}`;
     this.name = data.name || 'Sin nombre';
     this.baseUrl = data.baseUrl || '';
     this.calls = (data.calls || []).map(c => c instanceof HttpCall ? c : new HttpCall(c));
     this.createdAt = data.createdAt || new Date().toISOString();
-    this.source = data.source || 'manual'; // 'curl' | 'har' | 'capture' | 'manual'
+    this.source = data.source || 'manual'; // 'curl' | 'har' | 'manual' (valores antiguos se aceptan al cargar)
     this.notes = data.notes || '';
   }
 

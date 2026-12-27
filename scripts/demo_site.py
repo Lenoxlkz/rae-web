@@ -1,6 +1,6 @@
 """Sitio de prueba local: una mini API + página que la consume vía fetch().
 
-Sirve para E2E determinista del pipeline de captura (Obscura/Playwright).
+Sirve como API demo local determinista para pruebas de clientes generados.
 """
 import json
 import threading

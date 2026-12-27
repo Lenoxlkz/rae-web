@@ -21,14 +21,6 @@ const state = {
   currentFiles: [],   // archivos generados [{name, language, content}]
   currentLangId: null,
   activeFileIdx: 0,
-  serverUrl: localStorage.getItem('rae-server') || '',
-  sessionId: null,
-  captureToken: null,  // S-3: token de sesión; el WS interactivo lo exige
-  pollTimer: null,    // auto-refresh de la captura mientras esté activa
-  seenCallIds: new Set(),  // llamadas ya mostradas en el log (evita duplicados)
-  engineMode: 'auto',      // 'auto' | 'interactive'
-  ws: null,                // WebSocket del navegador embebido
-  wsAlive: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -38,19 +30,12 @@ const state = {
 const I18N = {
   es: {
     app_sub: 'API desde cualquier web · modo manual',
-    tab_curl: 'cURL', tab_har: 'HAR', tab_cap: 'Capturar',
+    tab_curl: 'cURL', tab_har: 'HAR',
     cap1_title: 'Consigue el tráfico', cap1_hint: 'Pega un comando cURL de DevTools o un archivo HAR',
     curl_label: 'Comando cURL (copiar como cURL desde DevTools)',
     har_label: 'Archivo HAR (JSON exportado del navegador)',
     btn_import: 'Importar', btn_demo: 'Probar con ejemplo', btn_load_har: 'Cargar HAR',
-    btn_paste_har: 'Pegar texto HAR', btn_capture: 'Iniciar captura', btn_refresh: 'Actualizar',
-    cap_label: 'URL del servidor de captura (opcional, despliegue propio)',
-    cap_url_label: 'Web a capturar', cap_idle: 'Sin captura activa',
-    cap_engine: 'Modo de captura',
-    cap_engine_auto: 'Rápido (automático)',
-    cap_engine_inter: 'Interactivo (pasa desafíos)',
-    bv_hint: 'Si aparece un desafío (Cloudflare), tócalo aquí para pasarlo',
-    bv_refresh: 'Refrescar vista', bv_stop: 'Terminar y capturar',
+    btn_paste_har: 'Pegar texto HAR',
     proj_title: 'Proyecto', proj_hint: 'Nombre y origen del tráfico',
     proj_name: 'Nombre del proyecto', btn_save: 'Guardar proyecto', btn_clear: 'Limpiar todo',
     cur_title: 'Curar el tráfico', cur_hint: 'Elige qué llamadas se convierten en funciones de tu cliente',
@@ -75,9 +60,9 @@ const I18N = {
     m4_t: 'Generar y descargar', m4_d: 'Elige lenguaje (Python, JS, Go…) y descarga tu cliente o el ZIP completo.',
     btn_got_it: 'Entendido',
     h1_t: 'Abre la web que te interesa', h1_d: 'Entra a la página que quieres convertir en API, en el navegador que sueles usar.',
-    h2_t: 'Abre las herramientas de desarrollador (DevTools)', h2_d: 'En PC con Chrome, Brave, Edge o Vivaldi: pulsa F12 (o Ctrl+Shift+I) y ve a la pestaña Red/Network. En Mac con Safari: activa "Mostrar menú Desarrollo" en Ajustes → Avanzado, luego Desarrollo → Mostrar inspector web → Red. En Android: usa Kiwi o Lemur (navegadores con DevTools en pantalla: menú ⋮ → Herramientas para desarrolladores), o saltéate todo esto con la pestaña Capturar de esta app y tu servidor.',
+    h2_t: 'Abre las herramientas de desarrollador (DevTools)', h2_d: 'En PC con Chrome, Brave, Edge o Vivaldi: pulsa F12 (o Ctrl+Shift+I) y ve a la pestaña Red/Network. En Mac con Safari: activa "Mostrar menú Desarrollo" en Ajustes → Avanzado, luego Desarrollo → Mostrar inspector web → Red. En Android: usa Kiwi o Lemur (navegadores con DevTools en pantalla: menú ⋮ → Herramientas para desarrolladores).',
     h3_t: 'Copia la petición que te interesa', h3_d: 'Recarga la página con la pestaña Red abierta (si no, la lista sale vacía), activa el filtro Fetch/XHR para ver solo llamadas de datos, haz clic derecho sobre una → Copiar → Copiar como cURL (bash). Pégalo aquí con toque largo → Pegar. ¿Quieres todo el flujo de la página de una vez? Clic derecho → Guardar todo como HAR y súbelo en la pestaña HAR.',
-    h4_t: 'Importa, cura y genera', h4_d: 'Pega el cURL, dale a Importar, marca las llamadas que quieras y elige tu lenguaje. Obtendrás un cliente con las credenciales ya incrustadas, listo para ejecutar.',
+    h4_t: 'Importa, cura y genera', h4_d: 'Pega el cURL, dale a Importar, marca las llamadas que quieras y elige tu lenguaje. Obtendrás un cliente saneado: las credenciales se leen de variables de entorno, nunca se incrustan.',
     h5_t: '¿Por qué es mejor que un scraper?', h5_d: 'Un scraper lee el diseño de la página y se rompe si cambian un botón. Este cliente usa la misma API que usa la propia web: aunque la rediseñen por completo, tu código sigue funcionando.',
     toast_imported: n => `Importadas ${n} llamadas. Ve a Curar.`,
     toast_parse_err: 'No se pudo interpretar la entrada. Revisa el formato.',
@@ -88,14 +73,6 @@ const I18N = {
     toast_need_calls: 'Primero importa llamadas (paso 1).',
     toast_need_sel: 'Marca al menos una llamada en Curar.',
     toast_cleared: 'Todo limpio.',
-    toast_no_server: 'Configura la URL del servidor de captura.',
-    toast_cap_started: sid => `Captura iniciada (${sid}). El tráfico aparecerá aquí solo.`,
-    toast_cap_done: n => `Captura terminada: ${n} llamadas. Ve a Curar.`,
-    toast_cap_empty: 'La captura terminó sin llamadas. La web quizá no hace peticiones propias o bloquea el acceso.',
-    toast_cap_blocked: 'Este sitio bloquea la captura con un muro anti-bot (Cloudflare). Ábrelo en tu navegador, pasa el challenge y copia las peticiones como cURL.',
-    toast_cap_err: 'Fallo la captura. Revisa la URL del servidor y la consola.',
-    srv_unreachable: 'No se puede conectar con el servidor: ¿URL y puerto correctos? Comprueba la consola.',
-    toast_no_target: 'Pon la URL de la web que quieres capturar.',
     toast_lang: 'Idioma cambiado.',
     empty_calls: 'Todavía no hay llamadas. Importa un cURL o un HAR.',
     empty_saved: 'Sin proyectos guardados todavía.',
@@ -103,37 +80,16 @@ const I18N = {
     confirm_clear: '¿Borrar todas las llamadas del proyecto actual?',
     confirm_delete_all: '¿Borrar TODOS los proyectos guardados? Esta acción no se puede deshacer.',
     confirm_delete_proj: '¿Borrar este proyecto?',
-    status_live: 'Capturando…', status_done: 'Terminada', status_error: 'Error',
-    waking_title: 'Despertando el servidor…',
-    waking_req: 'Incoming HTTP request detected ...',
-    waking_srv: 'Service waking up ...',
-    waking_hint: 'El servidor estaba dormido (plan gratuito). Espera: se está arrancando solo.',
-    waking_alive: '({"ok": true}) — El servidor está vivo. Enviando la captura…',
-    session_busy: 'Ya hay una captura en curso en el servidor. Conectando a ella…',
-    session_adopted: 'Sesión en curso adoptada: puedes seguir viéndola aquí.',
-    bv_connecting: 'Abriendo el navegador en el servidor…',
-    bv_noframes: 'Sin frames todavía (el navegador puede estar arrancando o esperando al servidor). Reintentando…',
-    bv_reconnected: 'Vista reconectada.',
-    bv_challenge: 'Desafío de Cloudflare detectado: tócalo en la vista para pasarlo.',
-    bv_loaded: 'Página cargada: capturando tráfico. Pulsa «Terminar y capturar» cuando quieras.',
-    engine_locked: 'Hay una sesión activa: termina o espera a que acabe para cambiar de modo.',
     filter_api: '/api/|/v[0-9]|/graphql|json',
   },
   en: {
     app_sub: 'API from any website · manual mode',
-    tab_curl: 'cURL', tab_har: 'HAR', tab_cap: 'Capture',
+    tab_curl: 'cURL', tab_har: 'HAR',
     cap1_title: 'Get the traffic', cap1_hint: 'Paste a DevTools cURL command or a HAR file',
     curl_label: 'cURL command (Copy as cURL from DevTools)',
     har_label: 'HAR file (JSON exported from the browser)',
     btn_import: 'Import', btn_demo: 'Try an example', btn_load_har: 'Load HAR',
-    btn_paste_har: 'Paste HAR text', btn_capture: 'Start capture', btn_refresh: 'Refresh',
-    cap_label: 'Capture server URL (optional, self-hosted)',
-    cap_url_label: 'Website to capture', cap_idle: 'No active capture',
-    cap_engine: 'Capture mode',
-    cap_engine_auto: 'Fast (automatic)',
-    cap_engine_inter: 'Interactive (pass challenges)',
-    bv_hint: 'If a challenge appears (Cloudflare), tap it here to pass it',
-    bv_refresh: 'Refresh view', bv_stop: 'Finish & capture',
+    btn_paste_har: 'Paste HAR text',
     proj_title: 'Project', proj_hint: 'Name and traffic source',
     proj_name: 'Project name', btn_save: 'Save project', btn_clear: 'Clear all',
     cur_title: 'Curate the traffic', cur_hint: 'Choose which calls become functions in your client',
@@ -158,9 +114,9 @@ const I18N = {
     m4_t: 'Generate and download', m4_d: 'Pick a language (Python, JS, Go…) and download your client or the full ZIP.',
     btn_got_it: 'Got it',
     h1_t: 'Open the website you want', h1_d: 'Go to the page you want to turn into an API, in the browser you usually use.',
-    h2_t: 'Open the developer tools (DevTools)', h2_d: 'On PC with Chrome, Brave, Edge or Vivaldi: press F12 (or Ctrl+Shift+I) and open the Network tab. On Mac with Safari: enable "Show Develop menu" in Settings → Advanced, then Develop → Show Web Inspector → Network. On Android: use Kiwi or Lemur (browsers with on-screen DevTools: menu ⋮ → Developer tools), or skip all of this with this app\'s Capture tab and your server.',
+    h2_t: 'Open the developer tools (DevTools)', h2_d: 'On PC with Chrome, Brave, Edge or Vivaldi: press F12 (or Ctrl+Shift+I) and open the Network tab. On Mac with Safari: enable "Show Develop menu" in Settings → Advanced, then Develop → Show Web Inspector → Network. On Android: use Kiwi or Lemur (browsers with on-screen DevTools: menu ⋮ → Developer tools).',
     h3_t: 'Copy the request you want', h3_d: 'Reload the page with the Network tab open (otherwise the list is empty), enable the Fetch/XHR filter to see only data calls, right-click one → Copy → Copy as cURL (bash). Long-press here to paste. Want the whole page flow at once? Right-click → Save all as HAR and upload it in the HAR tab.',
-    h4_t: 'Import, curate and generate', h4_d: 'Paste the cURL, hit Import, check the calls you want and pick your language. You get a client with credentials already embedded, ready to run.',
+    h4_t: 'Import, curate and generate', h4_d: 'Paste the cURL, hit Import, check the calls you want and pick your language. You get a sanitized client: credentials are read from environment variables, never embedded.',
     h5_t: 'Why is it better than a scraper?', h5_d: 'A scraper reads the page design and breaks when a button changes. This client uses the same API the website itself uses: even after a full redesign, your code keeps working.',
     toast_imported: n => `Imported ${n} calls. Go to Curate.`,
     toast_parse_err: 'Could not parse the input. Check the format.',
@@ -171,14 +127,6 @@ const I18N = {
     toast_need_calls: 'Import some calls first (step 1).',
     toast_need_sel: 'Check at least one call in Curate.',
     toast_cleared: 'All clear.',
-    toast_no_server: 'Set the capture server URL first.',
-    toast_cap_started: sid => `Capture started (${sid}). Traffic will show up here on its own.`,
-    toast_cap_done: n => `Capture finished: ${n} calls. Go to Curate.`,
-    toast_cap_empty: 'The capture finished with no calls. The site may not make its own requests, or it blocks access.',
-    toast_cap_blocked: 'This site blocks captures with an anti-bot wall (Cloudflare). Open it in your browser, pass the challenge and copy the requests as cURL.',
-    toast_cap_err: 'Capture failed. Check the server URL and console.',
-    srv_unreachable: 'Cannot connect to the server: are the URL and port right? Check the console.',
-    toast_no_target: 'Enter the URL of the site you want to capture.',
     toast_lang: 'Language switched.',
     empty_calls: 'No calls yet. Import a cURL or a HAR.',
     empty_saved: 'No saved projects yet.',
@@ -186,20 +134,6 @@ const I18N = {
     confirm_clear: 'Delete all calls of the current project?',
     confirm_delete_all: 'Delete ALL saved projects? This cannot be undone.',
     confirm_delete_proj: 'Delete this project?',
-    status_live: 'Capturing…', status_done: 'Finished', status_error: 'Error',
-    waking_title: 'Waking up the server…',
-    waking_req: 'Incoming HTTP request detected ...',
-    waking_srv: 'Service waking up ...',
-    waking_hint: 'The server was asleep (free plan). Hold on: it is starting by itself.',
-    waking_alive: '({"ok": true}) — The server is alive. Sending your capture…',
-    session_busy: 'A capture is already running on this server. Connecting to it…',
-    session_adopted: 'Ongoing session adopted: you can keep watching it here.',
-    bv_connecting: 'Opening the browser on the server…',
-    bv_noframes: 'No frames yet (the browser may still be starting or waiting for the server). Retrying…',
-    bv_reconnected: 'View reconnected.',
-    bv_challenge: 'Cloudflare challenge detected: tap it in the view to pass it.',
-    bv_loaded: 'Page loaded: capturing traffic. Press "Finish & capture" whenever you want.',
-    engine_locked: 'There is an active session: finish it (or wait) before switching modes.',
     filter_api: '/api/|/v[0-9]|/graphql|json',
   },
 };
@@ -566,416 +500,6 @@ function renderSaved() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Captura con servidor opcional                                       */
-/* ------------------------------------------------------------------ */
-
-async function startCapture() {
-  const server = ($('#server-url').value || '').trim().replace(/\/+$/, '');
-  const target = ($('#capture-url').value || '').trim();
-  if (!server) { toast(t('toast_no_server'), 'err'); return; }
-  localStorage.setItem('rae-server', server);
-  state.serverUrl = server;
-  // U-10: mensaje específico si falta el objetivo (antes sonaba a error del servidor)
-  if (!target) { toast(t('toast_no_target'), 'err'); return; }
-  stopAutoRefresh();
-  closeBrowserView();
-  state.seenCallIds = new Set();
-  const interactive = state.engineMode === 'interactive';
-
-  // 1) ¿el servidor está despierto? En el plan gratuito de Render el
-  //    servicio se duerme y tarda ~30-60 s en despertar. En vez de fallar
-  //    con un error seco, mostramos el mismo proceso que Render y
-  //    reintentamos cada 3 s hasta que /api/health responda {"ok":true}.
-  const awake = await waitServerAwake(server);
-  if (!awake) return;
-
-  // 2) arrancar la captura en el modo elegido
-  try {
-    const resp = await fetch(`${server}/api/capture/start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: target, engine: interactive ? 'interactive' : 'auto', wait_ms: 6000 }),
-    });
-    if (resp.status === 409) {
-      // ya hay una sesión en curso en el servidor (otra pestaña, otro
-      // dispositivo, o la tuya tras recargar): adoptarla en vez de fallar
-      const info = await resp.json();
-      const detail = info.detail || {};
-      logLine('sys', t('session_busy'));
-      if (detail.session_id) {
-        state.sessionId = detail.session_id;
-        state.captureToken = null;   // el 409 no expone el token (S-3)
-        if (detail.interactive || detail.engine === 'interactive') {
-          openBrowserView(server, detail.page_url || target);
-        }
-        setCapStatus('live');
-        startAutoRefresh();
-        toast(t('session_adopted'), 'ok');
-      } else {
-        toast(t('engine_locked'), 'err');
-      }
-      return;
-    }
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    state.sessionId = data.session_id;
-    state.captureToken = data.token || null;   // S-3: secreto para el WS
-    setCapStatus('live');
-    logLine('sys', `${state.sessionId} → ${target}${interactive ? ' · interactivo' : ''}`);
-    if (interactive) openBrowserView(server, target);
-    startAutoRefresh();
-  } catch (e) {
-    console.error(e);
-    toast(t('toast_cap_err'), 'err');
-    setCapStatus('error');
-  }
-}
-
-/* Espera a que el servidor despierte. Muestra el mismo mensaje que
-   Render («Incoming HTTP request detected ... / Service waking up ...»)
-   y reintenta cada 3 s; al responder {"ok":true} anuncia «estoy vivo»
-   y devuelve el control para enviar la captura al modo elegido. */
-async function waitServerAwake(server) {
-  setCapStatus('waking');
-  logLine('sys', t('waking_req'));
-  logLine('sys', t('waking_srv'));
-  let attempt = 0;
-  let connFails = 0;          // U-1: fallos de CONEXIÓN seguidos (URL rota/puerto cerrado)
-  const t0 = Date.now();
-  while (Date.now() - t0 < 180000) {          // máx 3 minutos
-    try {
-      const resp = await fetch(`${server}/api/health`, { signal: AbortSignal.timeout(8000) });
-      if (resp.ok) {
-        let ok = false;
-        try { ok = (await resp.json()).ok === true; } catch { ok = false; }
-        if (ok) {
-          logLine('ok', t('waking_alive').replace(/\\n/g, ' '));
-          return true;
-        }
-      }
-      connFails = 0;           // el servidor RESPONDE (aunque no ok): está despierto/arrancando
-    } catch { connFails++; }   // U-1: fetch lanzado = no hay servidor ahí
-    attempt++;
-    if (attempt % 2 === 0) logLine('sys', `${t('waking_srv')} (${Math.round((Date.now() - t0) / 1000)}s)`);
-    if (connFails >= 3) {      // U-1: 3 rechazos de conexión (~9 s) = URL incorrecta, no dormido
-      logLine('err', t('srv_unreachable'));
-      toast(t('srv_unreachable'), 'err');
-      setCapStatus('error');
-      return false;
-    }
-    await new Promise(r => setTimeout(r, 3000));   // reintento cada 3 s
-  }
-  toast(t('toast_cap_err'), 'err');
-  setCapStatus('error');
-  return false;
-}
-
-/* Auto-refresh: mientras la sesión esté activa, poll cada 3 s y log de
-   llamadas NUEVAS (por id). En el modo interactivo además imprime una
-   línea de resumen (llamadas + frames) cada 4 polls (~12 s) para que el
-   usuario vea progreso sin tocar "Actualizar". El botón sigue ahí para forzar. */
-function startAutoRefresh() {
-  stopAutoRefresh();
-  state.pollCount = 0;
-  state.pollTimer = setInterval(async () => {
-    if (!state.sessionId) { stopAutoRefresh(); return; }
-    state.pollCount = (state.pollCount || 0) + 1;
-    const keep = await pollCapture(true);
-    if (!keep) stopAutoRefresh();
-  }, 3000);
-}
-
-function stopAutoRefresh() {
-  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-}
-
-async function pollCapture(auto = false) {
-  if (!state.sessionId) { toast(t('toast_no_server'), 'err'); return false; }
-  const server = state.serverUrl || $('#server-url').value.trim().replace(/\/+$/, '');
-  try {
-    const resp = await fetch(`${server}/api/capture/${state.sessionId}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    // log incremental: solo las llamadas que no habíamos visto
-    if (Array.isArray(data.calls)) {
-      for (const c of data.calls) {
-        if (!state.seenCallIds.has(c.id)) {
-          state.seenCallIds.add(c.id);
-          logLine('req', `${c.method} ${c.url}`);
-        }
-      }
-    }
-    // resumen periódico en auto (~cada 12 s): señal de vida sin tocar nada
-    const summary = `${data.status} · ${data.calls?.length || 0} llamadas`
-      + (data.interactive && typeof data.frames_sent === 'number' ? ` · ${data.frames_sent} frames` : '');
-    logLine('sys', summary, !auto || (state.pollCount || 0) % 4 === 0);
-    if (data.status === 'done' || data.status === 'error') {
-      setCapStatus(data.status);
-      stopAutoRefresh();
-      closeBrowserView(data.status);
-      setEngineLocked(false);   // sesión acabada: liberar el selector de modo
-      if (data.status === 'error' && data.error) {
-        if (data.error.startsWith('blocked:')) {
-          toast(t('toast_cap_blocked'), 'err');
-          logLine('sys', t('toast_cap_blocked'));
-        } else {
-          toast(t('toast_cap_err'), 'err');
-          logLine('sys', data.error);
-        }
-      }
-      if (data.status === 'done' && data.calls?.length) {
-        const res = { calls: data.calls.map(c => ({ ...c, selected: true })), errors: [], warnings: [] };
-        importResult(res);
-      }
-      if (data.status === 'done' && !data.calls?.length) {
-        toast(t('toast_cap_empty'), 'err');
-      }
-      return false;   // fin: no seguir refrescando
-    }
-    setCapStatus('live');
-    return true;      // sigue viva: continuar auto-refresh
-  } catch (e) {
-    console.error(e);
-    toast(t('toast_cap_err'), 'err');
-    setCapStatus('error');
-    stopAutoRefresh();
-    return false;
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Navegador embebido (motor interactivo)                              */
-/* ------------------------------------------------------------------ */
-
-/* El servidor abre Chrome con la web objetivo y nos envía frames JPEG.
-   Los pintamos en un canvas y devolvemos clics/scroll/teclado por el
-   mismo WebSocket: así el usuario puede pasar desafíos de Cloudflare
-   con su propio dedo mientras el servidor graba el tráfico.
-
-   Fiabilidad (incidente "pantalla en blanco", 2026-12-04): antes, si el
-   WebSocket se caía o tardaba en llegar el primer frame, la vista se
-   quedaba blanca para siempre hasta pulsar "Refrescar vista". Ahora:
-   - watchDogFrame: si en 12 s no llega NINGÚN frame, reconecta solo.
-   - el servidor empuja estado JSON cada 2 s (URL real, nº de frames):
-     el usuario ve progreso sin tocar "Actualizar".
-   - interpretación: "desafío detectado", "página cargada", etc. */
-function openBrowserView(server, target) {
-  const view = $('#browser-view');
-  const canvas = $('#bv-canvas');
-  const hint = $('#bv-hint');
-  view.hidden = false;
-  $('#bv-url').textContent = target;
-  state.bv = { server, target, lastFrameAt: Date.now(), sawChallenge: false, sawLoaded: false };
-  state.sessionOver = false;
-  logLine('sys', t('bv_connecting'));
-  showHint(t('bv_connecting'));
-  connectBrowserWs();
-  bindBrowserInput(server);
-
-  // watchdog: sin frames durante 12 s -> reconectar (el usuario no debería
-  // tener que pulsar "Refrescar vista" jamás)
-  clearInterval(state.bvWatchdog);
-  state.bvWatchdog = setInterval(() => {
-    if (state.sessionOver || !state.bv) return;
-    if (!state.ws) {
-      logLine('err', t('bv_noframes'));
-      connectBrowserWs();
-      return;
-    }
-    if (state.wsAlive && Date.now() - state.bv.lastFrameAt > 12000) {
-      logLine('sys', t('bv_noframes'));
-      try { state.ws.close(); } catch { /* ignore */ }
-      state.ws = null;   // el watchdog lo reopen en la próxima pasada
-    }
-  }, 6000);
-}
-
-function showHint(msg) {
-  const hint = $('#bv-hint');
-  if (!hint) return;
-  hint.textContent = msg;
-  hint.classList.remove('hide');
-  clearTimeout(state.bvHintTimer);
-  state.bvHintTimer = setTimeout(() => hint.classList.add('hide'), 6000);
-}
-
-function connectBrowserWs() {
-  if (!state.sessionId || !state.bv) return;
-  const { server, target } = state.bv;
-  const canvas = $('#bv-canvas');
-  const ctx = canvas.getContext('2d');
-  const proto = server.startsWith('https') ? 'wss' : 'ws';
-  // S-3: el WS exige el token de sesión devuelto por /start
-  const tokenQs = state.captureToken ? `?token=${encodeURIComponent(state.captureToken)}` : '';
-  const ws = new WebSocket(`${proto}://${server.replace(/^https?:\/\//, '')}/ws/capture/${state.sessionId}${tokenQs}`);
-  ws.binaryType = 'arraybuffer';
-  state.ws = ws;
-  state.wsAlive = false;
-  const isReconnect = state.bv.reconnected || false;
-  state.bv.reconnected = true;
-
-  ws.onopen = () => {
-    state.wsAlive = true;
-    if (isReconnect) logLine('sys', t('bv_reconnected'));
-  };
-  ws.onclose = () => {
-    state.wsAlive = false;
-    // si la sesión sigue viva, el watchdog reconectará en breve
-  };
-  ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') {
-      // estado push del servidor (cada ~2 s): URL real y vida de la sesión
-      try {
-        const st = JSON.parse(ev.data);
-        if (st.type === 'state') {
-          if (st.status === 'done' || st.status === 'error') {
-            state.sessionOver = true;   // el poll hará el cierre completo
-            return;
-          }
-          if (st.page_url && st.page_url !== 'about:blank') {
-            $('#bv-url').textContent = st.page_url;
-            if (!state.bv.sawLoaded && !isChallengeUrl(st.page_url)) {
-              state.bv.sawLoaded = true;
-              logLine('sys', t('bv_loaded'));
-            }
-          }
-          // desafío de Cloudflare: URL o señales típicas
-          if (!state.bv.sawChallenge &&
-              (isChallengeUrl(st.page_url || '') || (st.page_url || '').includes('challenge'))) {
-            state.bv.sawChallenge = true;
-            showHint(t('bv_challenge'));
-            logLine('sys', t('bv_challenge'));
-          }
-        }
-      } catch { /* ignore */ }
-      return;
-    }
-    // frame JPEG
-    state.bv.lastFrameAt = Date.now();
-    const blob = new Blob([ev.data], { type: 'image/jpeg' });
-    const img = new Image();
-    img.onload = () => {
-      if (canvas.width !== img.width || canvas.height !== img.height) {
-        canvas.width = img.width;
-        canvas.height = img.height;
-      }
-      ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(img.src);
-    };
-    img.src = URL.createObjectURL(blob);
-  };
-}
-
-function isChallengeUrl(url) {
-  return /(^https?:\/\/[^/]*challenges\.cloudflare\.com)|(\/cdn-cgi\/challenge-platform)/.test(url || '');
-}
-
-/* Clics/scroll/teclado: se enlazan UNA vez (bindBrowserInput) y solo
-   envían si el WebSocket está abierto. */
-function bindBrowserInput(server) {
-  if (state.bvBound) return;
-  state.bvBound = true;
-  const canvas = $('#bv-canvas');
-  const sendInput = (obj) => {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify(obj));
-    }
-  };
-  const toPage = (evx, evy) => {
-    const r = canvas.getBoundingClientRect();
-    const x = Math.round((evx - r.left) / r.width * canvas.width);
-    const y = Math.round((evy - r.top) / r.height * canvas.height);
-    return { x, y };
-  };
-  canvas.onpointerdown = (e) => {
-    e.preventDefault();
-    const { x, y } = toPage(e.clientX, e.clientY);
-    sendInput({ type: 'click', x, y });
-  };
-  canvas.onwheel = (e) => {
-    e.preventDefault();
-    sendInput({ type: 'scroll', deltaY: Math.sign(e.deltaY) * 240 });
-  };
-  let touchStartY = null;
-  canvas.ontouchstart = (e) => { touchStartY = e.touches[0].clientY; };
-  canvas.ontouchmove = (e) => {
-    if (touchStartY === null) return;
-    e.preventDefault();
-    const dy = touchStartY - e.touches[0].clientY;
-    if (Math.abs(dy) > 28) {
-      sendInput({ type: 'scroll', deltaY: Math.round(dy) });
-      touchStartY = e.touches[0].clientY;
-    }
-  };
-  canvas.ontouchend = () => { touchStartY = null; };
-  // "Refrescar vista" ahora es un goto explícito (sigue siendo útil para
-  // re-navegar, pero el watchdog ya reconecta el stream por su cuenta)
-  $('#btn-bv-refresh').onclick = () => sendInput({ type: 'goto', url: $('#capture-url').value.trim() });
-  $('#btn-bv-stop').onclick = async () => {
-    try { await fetch(`${state.bv.server}/api/capture/${state.sessionId}/stop`, { method: 'POST' }); } catch { /* ignore */ }
-    pollCapture();
-  };
-}
-
-function closeBrowserView(status = '') {
-  state.sessionOver = true;
-  if (state.ws) {
-    try { state.ws.close(); } catch { /* ignore */ }
-    state.ws = null;
-  }
-  clearInterval(state.bvWatchdog);
-  clearTimeout(state.bvHintTimer);
-  state.bv = null;
-  state.bvBound = false;   // la próxima vista deberá re-enlazar el input
-  state.wsAlive = false;
-  const view = $('#browser-view');
-  if (view) view.hidden = true;
-  // si terminó bien, quitar listeners del canvas para no seguir mandando input
-  const canvas = $('#bv-canvas');
-  if (canvas) { canvas.onpointerdown = null; canvas.onwheel = null; canvas.ontouchstart = null; canvas.ontouchmove = null; canvas.ontouchend = null; }
-  if (status) logLine('sys', status);
-}
-
-function setCapStatus(kind) {
-  const box = $('#cap-status-box');
-  const dot = $('#cap-dot');
-  const text = $('#cap-status-text');
-  box.hidden = false;
-  $('#cap-log').hidden = false;
-  dot.className = 'dot' + (kind === 'live' ? ' live' : kind === 'waking' ? ' waking' : '');
-  text.textContent =
-    kind === 'live' ? t('status_live') :
-    kind === 'waking' ? t('waking_title') :
-    kind === 'done' ? t('status_done') :
-    kind === 'error' ? t('status_error') : t('cap_idle');
-  // flujo de modos: mientras haya sesión activa (o despertando) no se puede
-  // cambiar de modo ni lanzar otra captura — evita "probar los dos a la vez"
-  const busy = kind === 'live' || kind === 'waking';
-  setEngineLocked(busy);
-}
-
-/* Bloquea/desbloquea el selector de modo y el botón de captura. */
-function setEngineLocked(locked) {
-  const btn = $('#btn-start-capture');
-  const chips = [$('#chip-engine-auto'), $('#chip-engine-interactive')];
-  if (btn) {
-    btn.disabled = locked;
-    btn.title = locked ? t('engine_locked') : '';
-  }
-  chips.forEach(c => { if (c) c.disabled = locked; });
-}
-
-function logLine(kind, msg, show = true) {
-  if (!show) return;
-  const box = $('#cap-log');
-  const line = document.createElement('div');
-  line.className = `log-line ${kind}`;
-  line.textContent = msg;
-  box.appendChild(line);
-  box.scrollTop = box.scrollHeight;
-}
-
-/* ------------------------------------------------------------------ */
 /* Eventos                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1028,21 +552,6 @@ function bindEvents() {
   });
   $('#btn-import-har-text').addEventListener('click', () => {
     importResult(parseHar($('#har-text').value));
-  });
-  // captura
-  $('#btn-start-capture').addEventListener('click', startCapture);
-  $('#btn-poll-capture').addEventListener('click', () => pollCapture());
-  $('#server-url').value = state.serverUrl;
-  // selector de motor: rápido vs interactivo
-  $('#chip-engine-auto').addEventListener('click', () => {
-    state.engineMode = 'auto';
-    $('#chip-engine-auto').classList.add('active');
-    $('#chip-engine-interactive').classList.remove('active');
-  });
-  $('#chip-engine-interactive').addEventListener('click', () => {
-    state.engineMode = 'interactive';
-    $('#chip-engine-interactive').classList.add('active');
-    $('#chip-engine-auto').classList.remove('active');
   });
   // proyecto
   $('#btn-save-project').addEventListener('click', saveProject);
@@ -1109,6 +618,7 @@ function bindEvents() {
 /* ------------------------------------------------------------------ */
 
 function init() {
+  localStorage.removeItem('rae-server'); // migración: captura por servidor retirada
   applyI18n();
   bindEvents();
   renderLangChips();
