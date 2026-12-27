@@ -122,7 +122,7 @@ def main():
         # --- idioma EN ---
         page.click("#btn-lang")
         page.wait_for_timeout(300)
-        check("13. textos en inglés tras cambiar idioma", "Capture" in page.inner_text('[data-nav="capture"]'))
+        check("13. textos en inglés tras cambiar idioma", "Import" in page.inner_text('[data-nav="capture"]'))
         page.screenshot(path=f"{SHOTS}/05-english.png")
         page.click("#btn-lang")  # volver a ES
 

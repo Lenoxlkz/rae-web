@@ -2,12 +2,12 @@
 
 ## Visión general
 
-rae-web es una PWA estática: la captura es manual (cURL/HAR) desde el
+rae-web es una PWA estática: la importación es manual (cURL/HAR) desde el
 navegador del usuario, con su sesión y su IP. No hay servidor de captura ni
 automatización de navegador en datacenter.
 
 ```
-Capturar (cURL/HAR) → Curar → Generar (11 salidas) → Descargar ZIP/copy
+Importar (cURL/HAR) → Curar → Generar (11 salidas) → Descargar ZIP/copy
                          │
                          ▼
               core compartido (docs/js/core/)
@@ -17,7 +17,7 @@ Capturar (cURL/HAR) → Curar → Generar (11 salidas) → Descargar ZIP/copy
 
 ## Flujo de datos detallado
 
-### 1. Captura (2 vías de entrada)
+### 1. Importación (2 vías de entrada)
 
 | Vía | Cómo | Dónde se procesa |
 |---|---|---|

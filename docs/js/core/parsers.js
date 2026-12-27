@@ -4,6 +4,7 @@
  * array de llamadas planas y JSON plano de una sola llamada.
  */
 import { HttpCall, ParseResult, looksLikeJson, bodyTypeFromMime } from './model.js';
+import { sanitizeText } from './sanitize.js';
 
 /** Divide una línea de comandos respetando comillas simples, dobles y escapes. */
 export function splitShellLine(line) {
@@ -91,8 +92,10 @@ export function parseCurl(text) {
       if (idx > 0) {
         headers[h.slice(0, idx).trim()] = h.slice(idx + 1).trim();
       }
-    } else if (a === '-d' || a === '--data' || a === '--data-raw' || a === '--data-binary' || a === '--data-ascii' || a === '--form' || a === '-F') {
+    } else if (a === '-d' || a === '--data' || a === '--data-raw' || a === '--data-binary' || a === '--data-ascii' || a === '--data-urlencode' || a === '--form' || a === '--form-string' || a === '-F') {
       dataParts.push(next());
+    } else if (a === '--oauth2-bearer') {
+      headers['Authorization'] = `Bearer ${next()}`;
     } else if (a === '-X' || a === '--request') {
       method = next().toUpperCase();
     } else if (a === '-b' || a === '--cookie') {
@@ -116,17 +119,17 @@ export function parseCurl(text) {
     } else if (a === '--url') {
       url = next();
     } else if (a.startsWith('-')) {
-      res.warnings.push(`Opción cURL no soportada ignorada: ${a}`);
+      res.warnings.push(`Opción cURL no soportada ignorada: ${sanitizeText(a)}`);
     } else if (url === null) {
       url = a;
     } else {
-      res.warnings.push(`Argumento extra ignorado: ${a}`);
+      res.warnings.push(`Argumento extra ignorado: ${sanitizeText(a)}`);
     }
   }
 
   if (!url) { res.errors.push('El comando cURL no incluye ninguna URL.'); return res; }
   if (!/^https?:\/\//i.test(url)) {
-    if (url.includes('://')) { res.warnings.push(`Esquema inusual: ${url}`); }
+    if (url.includes('://')) { res.warnings.push(`Esquema inusual: ${sanitizeText(url)}`); }
     // U-4: anteponer https:// solo a lo que PARECE un host (dominio con
     // punto, puerto opcional). "hola esto no es un curl" no es una URL.
     else if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(:\d+)?([\/?#].*)?$/i.test(url)) url = 'https://' + url;
@@ -231,11 +234,20 @@ export function parseHar(textOrObj) {
       for (const c of (req.cookies || [])) call.cookies[c.name] = c.value;
       call.query = {};
       for (const q of (req.queryString || [])) call.query[q.name] = q.value;
-      const pd = req.postData?.text ?? harText({ text: req.postData?.text });
+      let pd = req.postData?.text ?? harText({ text: req.postData?.text });
+      // Algunos exportadores HAR omiten postData.text y solo traen params
+      // (formularios): sin reconstruirlo se perdían los campos del login.
+      if (!pd && Array.isArray(req.postData?.params) && req.postData.params.length) {
+        const params = new URLSearchParams();
+        for (const p of req.postData.params) {
+          if (p && p.name !== undefined) params.append(String(p.name), String(p.value ?? ''));
+        }
+        pd = params.toString();
+      }
       if (pd) {
         call.requestBody = pd;
         call.requestBodyType = looksLikeJson(pd) ? 'json'
-          : (req.postData?.mimeType?.includes('form') ? 'form' : 'raw');
+          : (req.postData?.mimeType?.includes('form') || Array.isArray(req.postData?.params) ? 'form' : 'raw');
       }
       const rt = harText(resp.content);
       if (rt) {

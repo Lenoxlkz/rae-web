@@ -141,3 +141,107 @@ test('flujos, terceros y paginación', () => {
   const page = paginationInfo([{ query: { cursor: 'abc' }, responseBody: '{"next_cursor":"def"}' }]);
   assert.equal(page.style, 'cursor');
 });
+
+/* ---- Ronda adversarial: variantes que antes se filtraban ---- */
+
+test('saneado adversarial: claves camelCase y compuestas', () => {
+  const project = new Project({
+    name: 'adversarial',
+    calls: [{
+      method: 'POST',
+      url: `https://api.example.test/api/login?authToken=${SECRET}&key=${SECRET}`,
+      headers: { AuthToken: SECRET, 'X-CSRFToken': SECRET, Referer: `https://api.example.test/cb?token=${SECRET}` },
+      responseHeaders: { Location: `https://api.example.test/cb?code=${SECRET}` },
+      requestBodyType: 'json',
+      requestBody: JSON.stringify({ user: { userPassword: SECRET, profile: { csrfToken: SECRET } } }),
+      responseBody: JSON.stringify({ data: [{ id: 1, authToken: SECRET }], next: `https://api.example.test/api/x?token=${SECRET}` }),
+    }],
+  });
+  const outputs = [JSON.stringify(project.toJSON())];
+  for (const generator of Object.values(GENERATORS)) {
+    for (const file of generator.gen(project)) outputs.push(file.content);
+  }
+  for (const file of genBundle(project, Object.keys(GENERATORS))) outputs.push(file.content);
+  assertNoSecrets(outputs, [SECRET]);
+});
+
+test('saneado adversarial: fragmento OAuth, XML, multipart y GraphQL', () => {
+  const frag = parseCurl(`curl 'https://api.example.test/callback#access_token=${SECRET}&state=ok'`);
+  assertNoSecrets(JSON.stringify(frag.calls.map(c => c.toJSON())), [SECRET]);
+  assert.match(frag.calls[0].url, /state=ok/);
+
+  const xml = new Project({ calls: [{ method: 'POST', url: 'https://api.example.test/login',
+    requestBodyType: 'raw', requestBody: `<login><password>${SECRET}</password></login>` }] });
+  assertNoSecrets(JSON.stringify(xml.toJSON()), [SECRET]);
+
+  const multi = new Project({ calls: [{ method: 'POST', url: 'https://api.example.test/login',
+    requestBodyType: 'form',
+    requestBody: `--B\r\nContent-Disposition: form-data; name="password"\r\n\r\n${SECRET}\r\n--B--` }] });
+  assertNoSecrets(JSON.stringify(multi.toJSON()), [SECRET]);
+
+  const gql = new Project({ calls: [{ method: 'POST', url: 'https://api.example.test/graphql',
+    requestBodyType: 'json',
+    requestBody: JSON.stringify({ query: `mutation { login(password: "${SECRET}") }` }) }] });
+  assertNoSecrets(JSON.stringify(gql.toJSON()), [SECRET]);
+});
+
+test('parsers: --data-urlencode, --oauth2-bearer y HAR postData.params', () => {
+  const enc = parseCurl(`curl https://api.example.test/login --data-urlencode password=${SECRET}`);
+  assert.equal(enc.calls.length, 1);
+  assertNoSecrets(JSON.stringify(enc.calls.map(c => c.toJSON())), [SECRET]);
+  assert.match(enc.calls[0].requestBody, /password=/);
+
+  const bearer = parseCurl(`curl https://api.example.test/me --oauth2-bearer ${SECRET}`);
+  assertNoSecrets(JSON.stringify(bearer.calls.map(c => c.toJSON())), [SECRET]);
+  assert.match(bearer.calls[0].headers.Authorization, /^Bearer __RAE_ENV_/);
+
+  const har = parseHar(JSON.stringify({ log: { entries: [{
+    request: { method: 'POST', url: 'https://api.example.test/login', headers: [], cookies: [],
+      queryString: [], postData: { mimeType: 'application/x-www-form-urlencoded',
+        params: [{ name: 'email', value: EMAIL }, { name: 'password', value: SECRET }] } },
+    response: { status: 200, headers: [], content: { mimeType: 'application/json', text: '{}' } },
+  }] } }));
+  assert.equal(har.calls.length, 1);
+  assert.match(har.calls[0].requestBody, /password=/);
+  assertNoSecrets(JSON.stringify(har.calls.map(c => c.toJSON())), [SECRET, EMAIL]);
+});
+
+test('esquemas: nulos, arrays vacíos, tipos mixtos y enum que crece', () => {
+  const nullable = schemaFromSamples([{ a: null }, { a: 'x' }]);
+  assert.equal(nullable.properties.a.type, 'string');
+  assert.equal(nullable.properties.a.nullable, true);
+
+  const emptyThenFilled = schemaFromSamples([{ a: [] }, { a: [1, 2] }]);
+  assert.equal(emptyThenFilled.properties.a.items.type, 'integer');
+
+  const mixed = schemaFromSamples([{ a: 1 }, { a: 'x' }, { a: true }]);
+  assert.equal(mixed.properties.a.oneOf.length, 3);
+
+  const manyStatuses = schemaFromSamples(
+    Array.from({ length: 20 }, (_, i) => ({ status: `s${i}` })));
+  assert.equal(manyStatuses.properties.status.enum, undefined);
+
+  const intFloat = schemaFromSamples([{ a: 1 }, { a: 1.5 }]);
+  assert.equal(intFloat.properties.a.type, 'number');
+});
+
+test('regresión UI: Capturar (motor por servidor) eliminado; queda Importar (cURL/HAR)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../docs/index.html', import.meta.url), 'utf8');
+  const app = await readFile(new URL('../docs/js/app.js', import.meta.url), 'utf8');
+  // Las únicas pestañas de importación son cURL y HAR: sin pestaña Capturar.
+  const tabs = [...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(tabs, ['curl', 'har']);
+  // Sin campo de URL de servidor ni textos de captura por servidor en la UI.
+  for (const src of [html, app]) {
+    assert.ok(!/server-url|url del servidor|servidor de captura/i.test(src));
+  }
+  // La única mención a rae-server es la migración que borra la clave vieja.
+  const raeServerLines = app.split('\n').filter(l => l.includes('rae-server'));
+  assert.equal(raeServerLines.length, 1);
+  assert.match(raeServerLines[0], /localStorage\.removeItem\('rae-server'\)/);
+  // La pantalla restante se llama Importar / Import de cara al usuario.
+  assert.match(app, /nav_cap: 'Importar'/);
+  assert.match(app, /nav_cap: 'Import'/);
+  assert.ok(!/nav_cap: '(Capturar|Capture)'/.test(app));
+});

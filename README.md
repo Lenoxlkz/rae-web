@@ -129,7 +129,7 @@ Con cualquiera de las dos llegas al mismo sitio: la pantalla **Curar** de rae-we
 
 ## Los 4 pasos de rae-web
 
-1. **Capturar** — Consigue el tráfico (cURL o HAR) e impórtalo. [Guía completa arriba](#cómo-conseguir-el-tráfico-de-una-web-guía-completa).
+1. **Importar** — Consigue el tráfico (cURL o HAR) e impórtalo. [Guía completa arriba](#cómo-conseguir-el-tráfico-de-una-web-guía-completa).
 2. **Curar** — Te aparece la lista de llamadas. Marca cuáles quieres convertir en funciones (toca una para marcar/desmarcar, **doble toque** para ver sus detalles y ponerle un nombre bonito). El botón **Solo API** preselecciona las que parecen de datos.
 3. **Generar** — Elige el lenguaje (Python, JavaScript, …) y pulsa **Generar código**. El cliente sale saneado: contraseñas, cookies, tokens, correos y claves nunca se incrustan; se leen de variables de entorno `RAE_*` que configuras en tu entorno.
 4. **Descargar** — **Copiar** al portapapeles, **Descargar** el archivo o **Descargar ZIP** con todo (cliente + README + OpenAPI + project.json).

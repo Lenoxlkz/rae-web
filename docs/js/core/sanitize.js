@@ -8,16 +8,50 @@
  * autenticación y referencias de entorno sin valor.
  */
 
-const SENSITIVE_KEY = /(^|[-_])(authorization|proxy-authorization|cookie|set-cookie|password|passwd|pwd|passphrase|secret|token|access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|apikey|client[-_]?secret|private[-_]?key|session|sessionid|sid|csrf|xsrf|otp|code|verification|sso|credential|auth|bearer|jwt|signature|sig)([-_]|$)/i;
-const EMAIL_KEY = /(^|[-_])(e-?mail|correo|username|user[-_]?name|login)([-_]|$)/i;
+// Segmentos que marcan una clave como sensible. La clave se trocea antes
+// (camelCase, guiones, guiones bajos, dígitos) para que variantes reales
+// como authToken, userPassword, X-CSRFToken o csrf_token se detecten igual
+// que authorization o api_key. Antes solo calzaban formas con separador y
+// las camelCase se filtraban a clientes, guardados y bundles.
+const SENSITIVE_SEGMENTS = new Set([
+  'authorization', 'cookie', 'password', 'passwd', 'pwd', 'passphrase',
+  'secret', 'token', 'apikey', 'session', 'sessionid', 'sid', 'csrf',
+  'xsrf', 'otp', 'code', 'verification', 'sso', 'credential', 'credentials',
+  'auth', 'bearer', 'jwt', 'signature', 'sig', 'key', 'private',
+  'contrasena', 'contraseña', 'clave',
+  'email', 'mail', 'correo', 'username', 'login',
+]);
+// Palabras fuertes: sensibles aunque vengan pegadas en minúscula
+// (authtoken, userpassword, secretkey). No se incluyen auth/code/sid/otp
+// como subcadena: darían falsos positivos en author/countryCode/etc.
+const SENSITIVE_SUBSTRINGS = [
+  'password', 'passwd', 'passphrase', 'secret', 'token', 'cookie',
+  'session', 'csrf', 'xsrf', 'authorization', 'credential', 'apikey',
+  'privatekey', 'contrasena', 'contraseña', 'username',
+];
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const LONG_SECRET_RE = /\b(?:sk|pk|rk|ghp|github_pat|xox[baprs]|AIza)[-_A-Za-z0-9]{12,}\b/g;
 
+function keySegments(key) {
+  return String(key || '')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')   // CSRFToken -> CSRF_Token
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')       // authToken -> auth_Token
+    .replace(/([a-zA-Z])(\d)/g, '$1_$2')          // token2 -> token_2
+    .replace(/(\d)([a-zA-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9ñ]+/)
+    .filter(Boolean);
+}
+
 export function isSensitiveKey(key) {
-  const k = String(key || '');
-  return SENSITIVE_KEY.test(k) || EMAIL_KEY.test(k);
+  const segments = keySegments(key);
+  if (segments.some(s => SENSITIVE_SEGMENTS.has(s))) return true;
+  // api_key / access_token / user_name: pares que forman la palabra compuesta
+  const compact = segments.join('');
+  if (compact === 'apikey' || compact === 'username') return true;
+  return SENSITIVE_SUBSTRINGS.some(w => compact.includes(w));
 }
 
 export function envNameFor(key, fallback = 'RAE_SECRET') {
@@ -33,14 +67,31 @@ export function envPlaceholder(key) {
   return `__RAE_ENV_${envNameFor(key).slice(4)}__`;
 }
 
-/** Redacta patrones sensibles dentro de texto libre sin tocar estructura. */
+/**
+ * Redacta patrones sensibles dentro de texto libre sin tocar estructura.
+ * Cubre lo que la redacción por clave no ve: asignaciones en cadenas
+ * (GraphQL, notas, mensajes), parámetros sensibles dentro de URLs pegadas
+ * en otro campo (Referer, Location, next), cuerpos XML y campos multipart.
+ */
 export function sanitizeText(text) {
   if (typeof text !== 'string') return text;
   return text
     .replace(EMAIL_RE, '__RAE_ENV_EMAIL__')
     .replace(JWT_RE, '__RAE_ENV_TOKEN__')
     .replace(BEARER_RE, (_m, scheme) => `${scheme} __RAE_ENV_AUTHORIZATION__`)
-    .replace(LONG_SECRET_RE, '__RAE_ENV_API_KEY__');
+    .replace(LONG_SECRET_RE, '__RAE_ENV_API_KEY__')
+    // ?token=… &code=… #access_token=… dentro de cualquier URL en el texto
+    .replace(/([?&#])([\w.-]+)=([^&#\s"'<]+)/g, (m, sep, name) =>
+      isSensitiveKey(name) ? `${sep}${name}=${envPlaceholder(name)}` : m)
+    // asignaciones clave=valor / clave: "valor" con nombre sensible
+    .replace(/([\w-]*(?:password|passwd|passphrase|secret|token|api[-_]?key|authorization|cookie|session|csrf|xsrf|credential|contrasena|contraseña|clave)[\w-]*\s*["']?\s*[:=]\s*["']?)[^"',&\s<}]+/gi,
+      (_m, prefix) => `${prefix}__RAE_ENV_SECRET__`)
+    // XML: <password>…</password> y variantes con prefijo de namespace
+    .replace(/<([\w:.-]+)>([^<]+)<\/\1>/g, (m, tag) =>
+      isSensitiveKey(tag.split(':').pop()) ? `<${tag}>__RAE_ENV_SECRET__</${tag}>` : m)
+    // multipart/form-data: el valor va tras la línea en blanco del campo
+    .replace(/(Content-Disposition:[^\r\n]*\bname="?([^"\r\n;]+)"?[^\r\n]*(?:\r\n|\n)(?:[^\r\n]*(?:\r\n|\n))*?\r?\n)([^\r\n]*)/gi,
+      (m, prefix, name) => isSensitiveKey(name) ? `${prefix}__RAE_ENV_SECRET__` : m);
 }
 
 function placeholderFor(key, value) {
@@ -103,10 +154,15 @@ export function sanitizeUrl(url) {
       if (isSensitiveKey(key)) u.searchParams.set(key, envPlaceholder(key));
       else u.searchParams.set(key, sanitizeText(u.searchParams.get(key)));
     }
+    // Fragmento: el flujo OAuth implícito devuelve #access_token=… ahí.
+    if (u.hash.includes('=')) {
+      u.hash = u.hash.replace(/([#&?])([\w.-]+)=([^&#\s]+)/g, (m, sep, name) =>
+        isSensitiveKey(name) ? `${sep}${name}=${envPlaceholder(name)}` : m);
+    }
     return u.toString();
   } catch {
-    return raw.replace(/([?&](?:password|passwd|pwd|secret|token|api[-_]?key|session|csrf|xsrf|sso|code)=)[^&#\s]+/gi,
-      (_m, prefix) => `${prefix}__RAE_ENV_SECRET__`);
+    return raw.replace(/([?&#])([\w.-]+)=([^&#\s]+)/g, (m, sep, name) =>
+      isSensitiveKey(name) ? `${sep}${name}=__RAE_ENV_SECRET__` : m);
   }
 }
 
