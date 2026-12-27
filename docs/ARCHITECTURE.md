@@ -2,47 +2,29 @@
 
 ## Visión general
 
-rae-web tiene dos partes desacopladas que se pueden usar por separado:
+rae-web es una PWA estática: la captura es manual (cURL/HAR) desde el
+navegador del usuario, con su sesión y su IP. No hay servidor de captura ni
+automatización de navegador en datacenter.
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  PARTE 1 · Web estática (app/) — corre 100% en el navegador      │
-│                                                                  │
-│  ┌──────────┐   ┌────────────┐   ┌───────────┐   ┌────────────┐  │
-│  │ Capturar │──▶│   Curar    │──▶│  Generar  │──▶│ Descargar  │  │
-│  │ cURL/HAR │   │ selección  │   │ 11 salidas│   │ ZIP/copy   │  │
-│  │ /server  │   │ y nombres  │   │ OpenAPI   │   │            │  │
-│  └──────────┘   └────────────┘   └───────────┘   └────────────┘  │
-│        │               │                │                         │
-│        └───────────────┴────────┬───────┘                         │
-│                                ▼                                 │
-│                   core compartido (docs/js/core/)                  │
-│         model.js · parsers.js · codegen.js · zip.js              │
-│         (determinista, sin IA, sin dependencias, testeado)        │
-└──────────────────────────────────────────────────────────────────┘
-                                 │ opcional
-                                 ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  PARTE 2 · Servidor de captura (server/) — autoalojado            │
-│                                                                  │
-│  FastAPI :8000 ──connectOverCDP──▶ Obscura (Rust, V8) :9333       │
-│      │        motor auto: obscura → fallback playwright/chromium  │
-│      ▼                                                           │
-│  sesiones → llamadas JSON / HAR 1.2 → formato core rae-web        │
-└──────────────────────────────────────────────────────────────────┘
+Capturar (cURL/HAR) → Curar → Generar (11 salidas) → Descargar ZIP/copy
+                         │
+                         ▼
+              core compartido (docs/js/core/)
+ model.js · parsers.js · sanitize.js · schema.js · codegen.js · zip.js
+        (determinista, sin IA, sin dependencias, testeado)
 ```
 
 ## Flujo de datos detallado
 
-### 1. Captura (3 vías de entrada)
+### 1. Captura (2 vías de entrada)
 
 | Vía | Cómo | Dónde se procesa |
 |---|---|---|
 | **cURL** | "Copiar como cURL" de DevTools → pegar | `parsers.js parseCurl()` en el navegador |
 | **HAR** | "Guardar todo como HAR" → subir archivo | `parsers.js parseHar()` en el navegador |
-| **Servidor** | Pestaña Capturar → POST `/api/capture/start` | `server/app/main.py` → Obscura/Playwright |
 
-Las tres vías producen el mismo modelo: `HttpCall[]` (method, url, headers,
+Ambas vías producen el mismo modelo: `HttpCall[]` (method, url, headers,
 query, cookies, requestBody, responseBody, status, mimeType…).
 
 ### 2. Curación
@@ -69,11 +51,13 @@ envía a ningún servidor: todo vive en `localStorage`.
 - **PowerShell 7** (`Invoke-RestMethod`)
 - **OpenAPI 3.0** (paths + securitySchemes detectados del tráfico)
 
-Convenciones heredadas de reverse-api-engineer: credenciales del tráfico
-incrustadas para ejecución con **cero configuración**, una función por
+Convención heredada de reverse-api-engineer: una función por
 endpoint, y el `main()` de ejemplo usa `demoCall()` (la primera llamada con
-respuesta JSON). Headers volátiles (cookie, content-length, host) se excluyen
-de los clientes para que el código sea reproducible.
+respuesta JSON). El saneado obligatorio redacta credenciales, cookies,
+tokens, correos y claves; los clientes leen variables de entorno `RAE_*`.
+`schema.js` infiere esquemas/DTOs desde cuerpos JSON y clasifica flujos
+(populares, recientes, ranking, tendencia, búsqueda, predictivo, detalle,
+capítulos y páginas).
 
 ### 4. Empaquetado
 
@@ -81,28 +65,11 @@ de los clientes para que el código sea reproducible.
 directorio central, CRC32 tabulado y nombres UTF-8. Funciona idéntico en
 navegador y Node (así lo testean los 64 tests del core).
 
-## El papel de Obscura
-
-Una web estática no puede ejecutar un navegador. El servidor de captura
-resuelve eso con **Obscura**, un navegador headless en Rust:
-
-- **Sin proceso Chromium**: renderizado nativo + V8, ~70 MB (vs ~300+ MB de Chromium).
-- **Habla CDP** (Chrome DevTools Protocol): expone `ws://…/devtools/browser`.
-- El servidor usa Playwright **solo como cliente de protocolo** con
-  `chromium.connect_over_cdp()`, registrando `page.on("request"/"response")`.
-- **Fallback automático**: si Obscura no responde, el motor `auto` reintenta
-  con Chromium/Playwright normal.
-
-Esta es exactamente la arquitectura pedida: "una web no puede ejecutar un
-navegador verdad? Entonces al tener a Obscura la herramienta se vuelve más
-sólida" — sí, y verificada con pruebas E2E reales (12/12).
-
 ## Seguridad
 
 - La web estática no envía datos a ningún tercero (sin telemetría, sin CDN).
-- El servidor rechaza URLs de red privada/loopback y metadata cloud
-  (protección SSRF, testeada), limita sesiones concurrentes y el tamaño de
-  cuerpos capturados.
+- El saneado se aplica al importar, guardar y generar; las pruebas fallan si
+  un secreto de fixture aparece en cualquier salida.
 - Ver [SECURITY.md](SECURITY.md).
 
 ## Decisiones de diseño
@@ -113,5 +80,3 @@ sólida" — sí, y verificada con pruebas E2E reales (12/12).
 | Core determinista sin IA | El usuario pidió modo manual sin depender de agentes: el resultado es instantáneo, reproducible y offline |
 | ZIP implementado a mano | Evita JSZip (300 KB) en móvil; 100 líneas y testeado |
 | Android-first (375px, touch, PWA) | Prioridad explícita del encargo: barra inferior, targets de 44px, safe-area, instalable |
-| Playwright como cliente CDP | Reutiliza el ecosistema maduro sin instalar Chromium cuando hay Obscura |
-| Motor `mock` en el servidor | Permite CI sin red y pruebas de regresión deterministas |

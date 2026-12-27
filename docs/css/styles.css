@@ -304,13 +304,6 @@ label.field {
   font-family: var(--font);
 }
 .chip.active { border-color: var(--accent); color: var(--accent); }
-/* Chips de modo bloqueados durante una sesión activa (flujo rápido/interactivo) */
-.chip:disabled, .chip[disabled] {
-  opacity: 0.45;
-  cursor: not-allowed;
-  filter: saturate(0.4);
-}
-
 /* ---------- Código generado ---------- */
 .code-block {
   position: relative;
@@ -395,7 +388,7 @@ label.field {
 .modal h3 { font-size: 1rem; margin-bottom: 4px; }
 .modal .sub { font-size: 0.8rem; color: var(--text-dim); margin-bottom: 14px; }
 
-/* ---------- Flujo de captura (servidor) ---------- */
+/* ---------- Estados vacíos ---------- */
 .cap-status {
   display: flex;
   align-items: center;
@@ -407,32 +400,6 @@ label.field {
   margin-bottom: 12px;
   font-size: 0.85rem;
 }
-.dot {
-  width: 10px; height: 10px;
-  border-radius: 50%;
-  background: var(--text-dim);
-  flex-shrink: 0;
-}
-.dot.live { background: var(--ok); box-shadow: 0 0 10px var(--ok); animation: pulse 1.2s infinite; }
-.dot.waking { background: var(--warn); box-shadow: 0 0 10px var(--warn); animation: pulse 1.2s infinite; }
-@keyframes pulse { 50% { opacity: 0.5; } }
-
-.log-box {
-  background: #0a0e16;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-family: var(--mono);
-  font-size: 0.72rem;
-  max-height: 200px;
-  overflow-y: auto;
-  margin-bottom: 12px;
-}
-.log-line { padding: 2px 0; word-break: break-all; }
-.log-line.req { color: var(--accent); }
-.log-line.err { color: var(--err); }
-.log-line.sys { color: var(--text-dim); }
-
 /* ---------- Filtros de llamadas ---------- */
 .filter-row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
 .filter-row input { flex: 1; min-width: 140px; font-family: var(--font); }
@@ -497,61 +464,6 @@ kbd {
   font-family: var(--mono);
   font-size: 0.78em;
 }
-
-/* ---------- Navegador embebido (motor interactivo) ---------- */
-.engine-row { margin-top: 12px; }
-.chip-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.chip-row .chip { min-height: 38px; }
-
-.browser-view {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  overflow: hidden;
-  margin: 12px 0;
-  background: var(--bg-elev);
-}
-.bv-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  background: #0a0e16;
-  border-bottom: 1px solid var(--border);
-  font-size: 0.75rem;
-  color: var(--text-dim);
-}
-.bv-url {
-  font-family: var(--mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  direction: ltr;
-}
-.bv-canvas-wrap { position: relative; }
-#bv-canvas {
-  display: block;
-  width: 100%;
-  height: auto;
-  background: #fff;
-  touch-action: manipulation;   /* evita zoom por doble tap al clicar */
-  cursor: pointer;
-}
-.bv-hint {
-  position: absolute;
-  left: 50%;
-  bottom: 10px;
-  transform: translateX(-50%);
-  background: rgba(10, 14, 22, 0.85);
-  color: var(--text);
-  padding: 6px 12px;
-  border-radius: 8px;
-  font-size: 0.75rem;
-  pointer-events: none;
-  transition: opacity .4s;
-  max-width: 90%;
-  text-align: center;
-}
-.bv-hint.hide { opacity: 0; }
 
 /* ---------- Responsivo ---------- */
 @media (min-width: 640px) {

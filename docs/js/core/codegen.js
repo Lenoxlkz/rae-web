@@ -1,7 +1,8 @@
 /**
  * rae-web · codegen.js
  * Generadores de clientes API deterministas (sin IA) a partir de las llamadas curadas.
- * Convenciones heredadas de reverse-api-engineer: credenciales incrustadas,
+ * Convenciones heredadas de reverse-api-engineer, con saneado obligatorio:
+ * ningún valor sensible observado se incrusta; solo referencias de entorno.
  * una función por endpoint, ejemplo ejecutable, README.
  *
  * Cada generador recibe un Project y devuelve archivos {name, language, content}.
@@ -16,8 +17,133 @@
  *  - Errores HTTP con estado, ruta afectada y cuerpo de la respuesta del servidor.
  *  - Nombres de función únicos (sufijo _2, _3… si colisionan).
  */
-import { s, safeName } from './model.js';
+import { s, safeName, Project } from './model.js';
+import { sanitizeProjectData } from './sanitize.js';
+import { classifyFlow, inferParameterSchema, isThirdPartyCall, paginationInfo, parseJsonBody, schemaFromSamples } from './schema.js';
 import { genCheckFixtureTs, genBehaviorTestTs, genCheckFixtureMjs } from './fixtures-tools.js';
+
+/** Copia saneada para generar: ni mutaciones posteriores del modelo filtran secretos. */
+function safeProject(project) {
+  const data = project?.toJSON ? project.toJSON() : project;
+  return new Project(sanitizeProjectData(data || {}));
+}
+
+const ENV_PLACEHOLDER_RE = /__RAE_ENV_([A-Z0-9_]+)__/g;
+
+function envExpression(langId, name) {
+  const env = `RAE_${name}`;
+  switch (langId) {
+    case 'python': return `os.environ.get("${env}", "")`;
+    case 'javascript':
+    case 'typescript': return `(globalThis.process?.env?.${env} ?? "")`;
+    case 'go': return `os.Getenv("${env}")`;
+    case 'java': return `System.getenv().getOrDefault("${env}", "")`;
+    case 'csharp': return `(Environment.GetEnvironmentVariable("${env}") ?? "")`;
+    case 'php': return `(getenv('${env}') ?: '')`;
+    case 'ruby': return `ENV.fetch("${env}", "")`;
+    case 'c': return `rae_env("${env}")`;
+    case 'powershell': return `$env:${env}`;
+    default: return `""`;
+  }
+}
+
+function concatOperator(langId) {
+  return langId === 'php' ? ' . ' : ' + ';
+}
+
+/**
+ * Convierte placeholders de saneado en lecturas de entorno del lenguaje.
+ * En C, los placeholders embebidos se resuelven con rae_expand_env() para no
+ * generar concatenaciones inválidas de literales con llamadas a función.
+ */
+function applyEnvPlaceholders(content, langId) {
+  if (!content.includes('__RAE_ENV_')) return content;
+  let out = content;
+  if (langId === 'powershell') {
+    return out.replace(ENV_PLACEHOLDER_RE, (_m, name) => `$env:RAE_${name}`);
+  }
+  if (langId === 'c') {
+    out = out.replace(/"((?:\\.|[^"\\\n])*__RAE_ENV_[A-Z0-9_]+__(?:\\.|[^"\\\n])*)"/g,
+      (_m, inner) => `rae_expand_env("${inner}")`);
+    if (!out.includes('static char *rae_expand_env')) {
+      const helper = [
+        'static const char *rae_env(const char *name) {',
+        '  const char *value = getenv(name);',
+        '  return value ? value : "";',
+        '}',
+        'static char *rae_expand_env(const char *input) {',
+        '  size_t cap = strlen(input) + 256;',
+        '  char *out = malloc(cap);',
+        '  if (!out) return NULL;',
+        '  size_t used = 0;',
+        '  const char *p = input;',
+        '  while (*p) {',
+        '    const char *mark = strstr(p, "__RAE_ENV_");',
+        '    if (!mark) {',
+        '      size_t n = strlen(p);',
+        '      if (used + n + 1 > cap) { cap = used + n + 256; out = realloc(out, cap); if (!out) return NULL; }',
+        '      memcpy(out + used, p, n); used += n; break;',
+        '    }',
+        '    size_t before = (size_t)(mark - p);',
+        '    const char *end = strstr(mark + 10, "__");',
+        '    if (!end) {',
+        '      size_t n = strlen(p);',
+        '      if (used + n + 1 > cap) { cap = used + n + 256; out = realloc(out, cap); if (!out) return NULL; }',
+        '      memcpy(out + used, p, n); used += n; break;',
+        '    }',
+        '    char name[128];',
+        '    size_t name_len = (size_t)(end - (mark + 2));',
+        '    if (name_len >= sizeof(name)) name_len = sizeof(name) - 1;',
+        '    memcpy(name, mark + 2, name_len); name[name_len] = 0;',
+        '    const char *value = rae_env(name);',
+        '    size_t value_len = strlen(value);',
+        '    if (used + before + value_len + 1 > cap) { cap = used + before + value_len + 256; out = realloc(out, cap); if (!out) return NULL; }',
+        '    memcpy(out + used, p, before); used += before;',
+        '    memcpy(out + used, value, value_len); used += value_len;',
+        '    p = end + 2;',
+        '  }',
+        '  out[used] = 0;',
+        '  return out;',
+        '}',
+        '',
+      ].join('\n');
+      out = out.replace('#include <curl/curl.h>\n', `#include <curl/curl.h>\n\n${helper}`);
+    }
+    return out;
+  }
+
+  const quotes = langId === 'php' ? ['"', "'"] : ['"'];
+  for (const quote of quotes) {
+    const quoted = new RegExp(`${quote}((?:\\\\.|[^${quote}\\\\n])*__RAE_ENV_[A-Z0-9_]+__(?:\\\\.|[^${quote}\\\\n])*)${quote}`, 'g');
+    out = out.replace(quoted, (_m, inner) => {
+      const parts = [];
+      let last = 0;
+      for (const match of inner.matchAll(ENV_PLACEHOLDER_RE)) {
+        if (match.index > last) parts.push(`${quote}${inner.slice(last, match.index)}${quote}`);
+        parts.push(envExpression(langId, match[1]));
+        last = match.index + match[0].length;
+      }
+      if (last < inner.length) parts.push(`${quote}${inner.slice(last)}${quote}`);
+      return parts.join(concatOperator(langId));
+    });
+  }
+  // Placeholders fuera de comillas (p. ej. comentarios o JSON embebido):
+  // se dejan como referencia textual segura, sin valor.
+  if (langId === 'python' && !/^import os$/m.test(out)) {
+    out = out.replace(/^import json$/m, 'import json\nimport os');
+  }
+  if (langId === 'go' && !out.includes('"os"')) {
+    out = out.replace('\t"net/http"', '\t"net/http"\n\t"os"');
+  }
+  return out;
+}
+
+function finalizeFiles(files, langId) {
+  return (files || []).map(file => ({
+    ...file,
+    content: applyEnvPlaceholders(String(file.content || ''), langId),
+  }));
+}
 
 /* ------------------------------------------------------------------ */
 /* Utilidades compartidas                                             */
@@ -222,7 +348,7 @@ function authSummary(call) {
   const h = call.headers || {};
   const found = [];
   for (const [k, v] of Object.entries(h)) {
-    if (/authorization|api-?key|token|csrf|xsrf/i.test(k)) found.push(`${k}: ${s(v).slice(0, 24)}…`);
+    if (/authorization|api-?key|token|csrf|xsrf/i.test(k)) found.push(`${k}: valor por entorno (saneado)`);
   }
   const c = call.cookies || {};
   if (Object.keys(c).length) found.push(`cookies: ${Object.keys(c).join(', ')}`);
@@ -286,11 +412,127 @@ function paramSummary(call) {
   return parts.length ? parts.join(' · ') : '—';
 }
 
+
+/** DTOs de respuesta derivados de cuerpos JSON observados. */
+function responseSchemas(calls, names) {
+  return operations(calls).map(({ group }) => {
+    const samples = group.map(c => parseJsonBody(c.responseBody)).filter(v => v !== undefined);
+    if (!samples.length) return null;
+    const first = group[0];
+    return {
+      name: `${pascal(names.get(first.id))}Response`,
+      schema: schemaFromSamples(samples),
+      flow: first.flow || classifyFlow(first),
+    };
+  }).filter(Boolean);
+}
+
+function dtoType(schema, langId, depth = 0) {
+  if (!schema || depth > 8) return { python: 'Any', go: 'any', java: 'Object', csharp: 'object', javascript: 'unknown' }[langId] || 'object';
+  if (schema.oneOf || schema.anyOf) {
+    const parts = (schema.oneOf || schema.anyOf).map(s => dtoType(s, langId, depth + 1));
+    if (langId === 'python') return `Union[${[...new Set(parts)].join(', ')}]`;
+    return { go: 'any', java: 'Object', csharp: 'object', javascript: [...new Set(parts)].join(' | ') }[langId] || 'object';
+  }
+  switch (schema.type) {
+    case 'integer': return { python: 'int', go: 'int64', java: 'Long', csharp: 'long', javascript: 'number' }[langId];
+    case 'number': return { python: 'float', go: 'float64', java: 'Double', csharp: 'double', javascript: 'number' }[langId];
+    case 'boolean': return { python: 'bool', go: 'bool', java: 'Boolean', csharp: 'bool', javascript: 'boolean' }[langId];
+    case 'string': return { python: 'str', go: 'string', java: 'String', csharp: 'string', javascript: 'string' }[langId];
+    case 'array': {
+      const inner = dtoType(schema.items || {}, langId, depth + 1);
+      return { python: `list[${inner}]`, go: `[]${inner}`, java: `java.util.List<${inner}>`, csharp: `System.Collections.Generic.List<${inner}>`, javascript: `${inner}[]` }[langId];
+    }
+    case 'object': {
+      if (langId === 'go' && schema.properties) {
+        const fields = Object.entries(schema.properties).map(([k, v]) => {
+          const optional = !(schema.required || []).includes(k) || v.nullable;
+          let type = dtoType(v, langId, depth + 1);
+          if (optional && !type.startsWith('[]') && type !== 'any') type = `*${type}`;
+          return `\t\t${pascal(safeName(k))} ${type} \`json:"${k}${optional ? ',omitempty' : ''}"\``;
+        });
+        return `struct {\n${fields.join('\n')}\n\t}`;
+      }
+      return { python: 'dict[str, Any]', go: 'map[string]any', java: 'java.util.Map<String, Object>', csharp: 'System.Collections.Generic.Dictionary<string, object>', javascript: 'Record<string, unknown>' }[langId];
+    }
+    default: return { python: 'Any', go: 'any', java: 'Object', csharp: 'object', javascript: 'unknown' }[langId] || 'object';
+  }
+}
+
+function dtoDefinitions(langId, calls, names) {
+  const dtos = responseSchemas(calls, names);
+  if (!dtos.length) return [];
+  const L = [];
+  if (langId === 'python') {
+    L.push('# DTOs inferidos de cuerpos de respuesta JSON observados.');
+    for (const dto of dtos) {
+      if (dto.schema.type === 'object' && dto.schema.properties) {
+        L.push(`class ${dto.name}(TypedDict, total=False):`);
+        for (const [k, v] of Object.entries(dto.schema.properties)) {
+          L.push(`    ${safeName(k)}: ${dtoType(v, langId)}`);
+        }
+      } else {
+        L.push(`${dto.name} = ${dtoType(dto.schema, langId)}`);
+      }
+      L.push('');
+    }
+  } else if (langId === 'go') {
+    L.push('// DTOs inferidos de cuerpos de respuesta JSON observados.');
+    for (const dto of dtos) {
+      L.push(`type ${dto.name} ${dtoType(dto.schema, langId)}`);
+      L.push('');
+    }
+  } else if (langId === 'java') {
+    L.push('    // DTOs inferidos de cuerpos de respuesta JSON observados.');
+    for (const dto of dtos) {
+      if (dto.schema.type === 'object' && dto.schema.properties) {
+        const fields = Object.entries(dto.schema.properties)
+          .map(([k, v]) => `${dtoType(v, langId)} ${camel(safeName(k))}`).join(', ');
+        L.push(`    public record ${dto.name}(${fields}) {}`);
+      } else {
+        L.push(`    public record ${dto.name}(${dtoType(dto.schema, langId)} value) {}`);
+      }
+    }
+    L.push('');
+  } else if (langId === 'csharp') {
+    L.push('// DTOs inferidos de cuerpos de respuesta JSON observados.');
+    for (const dto of dtos) {
+      L.push(`public class ${dto.name}`);
+      L.push('{');
+      if (dto.schema.type === 'object' && dto.schema.properties) {
+        for (const [k, v] of Object.entries(dto.schema.properties)) {
+          L.push(`    public ${dtoType(v, langId)} ${pascal(safeName(k))} { get; set; }`);
+        }
+      } else {
+        L.push(`    public ${dtoType(dto.schema, langId)} Value { get; set; }`);
+      }
+      L.push('}');
+      L.push('');
+    }
+  } else if (langId === 'javascript') {
+    L.push('/** DTOs inferidos de cuerpos de respuesta JSON observados. */');
+    for (const dto of dtos) {
+      L.push(`/** @typedef {${dtoType(dto.schema, langId)}} ${dto.name} */`);
+    }
+    L.push('');
+  } else {
+    const comment = ['powershell', 'ruby'].includes(langId) ? '#' : langId === 'php' ? '//' : '/*';
+    const end = comment === '/*' ? ' */' : '';
+    L.push(`${comment} DTOs/esquemas inferidos de respuestas JSON: ${dtos.map(d => d.name).join(', ')}${end}`);
+    for (const dto of dtos) {
+      L.push(`${comment} ${dto.name} (${dto.flow}): ${JSON.stringify(dto.schema)}${end}`);
+    }
+    L.push('');
+  }
+  return L;
+}
+
 /* ------------------------------------------------------------------ */
 /* Generador Python                                                    */
 /* ------------------------------------------------------------------ */
 
 export function genPython(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
@@ -307,7 +549,7 @@ export function genPython(project) {
   L.push('"""');
   L.push('');
   L.push('import json');
-  L.push('from typing import Any, Optional');
+  L.push('from typing import Any, Optional, TypedDict, Union');
   L.push('from urllib.parse import quote, urlencode');
   L.push('');
   L.push('import requests');
@@ -321,6 +563,7 @@ export function genPython(project) {
     L.push('})');
   }
   L.push('');
+  L.push(...dtoDefinitions('python', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     const pp = pathParams(c);
@@ -410,7 +653,7 @@ export function genPython(project) {
     L.push('    print("Sin endpoints seleccionados.")');
   }
   L.push('');
-  return [{ name: 'api_client.py', language: 'python', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'api_client.py', language: 'python', content: L.join('\n') }], 'python');
 }
 
 /* ------------------------------------------------------------------ */
@@ -418,6 +661,7 @@ export function genPython(project) {
 /* ------------------------------------------------------------------ */
 
 export function genJavaScript(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
@@ -459,6 +703,7 @@ export function genJavaScript(project) {
   L.push('// Respuestas 204/205/304 → null. Timeout y reintentos configurables');
   L.push('// con createApiClient(). Respuestas JSON validadas en runtime.');
   L.push('');
+  L.push(...dtoDefinitions('javascript', calls, new Map(opMeta.map(m => [m.group[0].id, m.fn]))));
   // ---- errores tipados ----
   L.push('/** Escritura bloqueada por la guarda: se lanza ANTES de tocar la red (no hubo fetch). */');
   L.push('export class ApiWriteGuardError extends Error {');
@@ -896,12 +1141,12 @@ export function genJavaScript(project) {
     L.push('}');
     L.push('');
   }
-  return [
+  return finalizeFiles([
     { name: 'api_client.mjs', language: 'javascript', content: L.join('\n') },
     { name: 'demo.mjs', language: 'javascript', content: genJsDemo(opMeta, host) },
     // verificación de contratos (JS): fixtures reales o en vivo (solo GET)
     { name: 'check_fixture.mjs', language: 'javascript', content: genCheckFixtureMjs(opMeta) },
-  ];
+  ], 'javascript');
 }
 
 /** Demo seguro JS: solo lectura por defecto; --write para incluir los POST. */
@@ -1488,6 +1733,7 @@ function typeFromShapeV2(sh, depth = 0) {
 }
 
 export function genTypeScript(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const host = calls.length ? (dominantHost(calls) || urlHost(calls[0])) : 'https://example.com';
   const withCookies = calls.find(c => Object.keys(c.cookies || {}).length);
@@ -2020,7 +2266,7 @@ export function genTypeScript(project) {
     L.push('}');
     L.push('');
   }
-  return [
+  return finalizeFiles([
     { name: 'api_client.ts', language: 'typescript', content: L.join('\n') },
     { name: 'demo.ts', language: 'typescript', content: genTsDemo(opMeta, host) },
     // verificación de contratos: fixtures reales o en vivo (solo GET)
@@ -2059,7 +2305,7 @@ export function genTypeScript(project) {
         devDependencies: { tsx: '^4', typescript: '^5', '@types/node': '^22' },
       }, null, 2),
     },
-  ];
+  ], 'typescript');
 }
 
 /** Demo seguro: solo lectura por defecto; --write con confirmación explícita. */
@@ -2287,6 +2533,7 @@ function genTsDemo(opMeta, host) {
 /* ------------------------------------------------------------------ */
 
 export function genGo(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const pkg = safeName(project.name).toLowerCase() || 'apiclient';
@@ -2309,6 +2556,7 @@ export function genGo(project) {
   L.push('');
   L.push('var client = &http.Client{}');
   L.push('');
+  L.push(...dtoDefinitions('go', calls, names));
   for (const c of calls) {
     const fn = pascal(names.get(c.id));
     L.push(`// ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
@@ -2358,7 +2606,7 @@ export function genGo(project) {
   }
   L.push('}');
   L.push('');
-  return [{ name: 'main.go', language: 'go', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'main.go', language: 'go', content: L.join('\n') }], 'go');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2366,6 +2614,7 @@ export function genGo(project) {
 /* ------------------------------------------------------------------ */
 
 export function genJava(project) {
+  project = safeProject(project);
   return genJavaFiles(project, project.selectedCalls);
 }
 
@@ -2388,6 +2637,7 @@ function genJavaFiles(project, calls) {
   L.push('            .connectTimeout(Duration.ofSeconds(30))');
   L.push('            .build();');
   L.push('');
+  L.push(...dtoDefinitions('java', calls, names));
   for (const c of calls) {
     const fn = camel(names.get(c.id));
     L.push(`    /** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
@@ -2423,7 +2673,7 @@ function genJavaFiles(project, calls) {
   L.push('    }');
   L.push('}');
   L.push('');
-  return [{ name: 'ApiClient.java', language: 'java', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'ApiClient.java', language: 'java', content: L.join('\n') }], 'java');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2431,6 +2681,7 @@ function genJavaFiles(project, calls) {
 /* ------------------------------------------------------------------ */
 
 export function genCSharp(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const L = [];
@@ -2446,6 +2697,8 @@ export function genCSharp(project) {
   L.push(`    private const string BaseUrl = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
   L.push('    private static readonly HttpClient Http = new HttpClient();');
   L.push('');
+  // DTOs al final del archivo, fuera de ApiClient.
+
   for (const c of calls) {
     const fn = pascal(names.get(c.id));
     L.push(`    // ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
@@ -2482,7 +2735,8 @@ export function genCSharp(project) {
   L.push('    }');
   L.push('}');
   L.push('');
-  return [{ name: 'ApiClient.cs', language: 'csharp', content: L.join('\n') }];
+  L.push(...dtoDefinitions('csharp', calls, names));
+  return finalizeFiles([{ name: 'ApiClient.cs', language: 'csharp', content: L.join('\n') }], 'csharp');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2490,6 +2744,7 @@ export function genCSharp(project) {
 /* ------------------------------------------------------------------ */
 
 export function genPHP(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const L = [];
@@ -2500,6 +2755,7 @@ export function genPHP(project) {
   L.push('');
   L.push(`$BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
   L.push('');
+  L.push(...dtoDefinitions('php', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
@@ -2537,7 +2793,7 @@ export function genPHP(project) {
     L.push('}');
   }
   L.push('');
-  return [{ name: 'api_client.php', language: 'php', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'api_client.php', language: 'php', content: L.join('\n') }], 'php');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2545,6 +2801,7 @@ export function genPHP(project) {
 /* ------------------------------------------------------------------ */
 
 export function genRuby(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const L = [];
@@ -2557,6 +2814,7 @@ export function genRuby(project) {
   L.push('');
   L.push(`BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
   L.push('');
+  L.push(...dtoDefinitions('ruby', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     L.push(`# ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
@@ -2592,7 +2850,7 @@ export function genRuby(project) {
   }
   L.push('end');
   L.push('');
-  return [{ name: 'api_client.rb', language: 'ruby', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'api_client.rb', language: 'ruby', content: L.join('\n') }], 'ruby');
 }
 
 function rubyClassForMethod(m) {
@@ -2605,6 +2863,7 @@ function rubyClassForMethod(m) {
 /* ------------------------------------------------------------------ */
 
 export function genC(project) {
+  project = safeProject(project);
   return genCFiles(project, project.selectedCalls);
 }
 
@@ -2621,6 +2880,7 @@ function genCFiles(project, calls) {
   L.push('');
   L.push(`#define BASE_URL ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
   L.push('');
+  L.push(...dtoDefinitions('c', calls, names));
   L.push('struct mem { char *data; size_t size; };');
   L.push('');
   L.push('static size_t cb(char *ptr, size_t size, size_t nmemb, void *ud) {');
@@ -2635,6 +2895,14 @@ function genCFiles(project, calls) {
   L.push('  return total;');
   L.push('}');
   L.push('');
+  L.push('static char *rae_join(const char *a, const char *b) {');
+  L.push('  size_t n = strlen(a) + strlen(b) + 1;');
+  L.push('  char *out = malloc(n);');
+  L.push('  if (!out) return NULL;');
+  L.push('  snprintf(out, n, "%s%s", a, b);');
+  L.push('  return out;');
+  L.push('}');
+  L.push('');
   for (const c of calls) {
     const fn = 'api_' + names.get(c.id);
     L.push(`/* ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'} */`);
@@ -2644,7 +2912,7 @@ function genCFiles(project, calls) {
     L.push('  struct mem m = {0};');
     L.push('  m.data = malloc(1);');
     L.push('  m.data[0] = 0;');
-    L.push(`  curl_easy_setopt(curl, CURLOPT_URL, BASE_URL "${escBs(urlPath(c) + qsLiteral(c))}");`);
+    L.push(`  curl_easy_setopt(curl, CURLOPT_URL, rae_join(BASE_URL, "${escBs(urlPath(c) + qsLiteral(c))}"));`);
     const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
       L.push('  struct curl_slist *hs = NULL;');
@@ -2698,7 +2966,7 @@ function genCFiles(project, calls) {
   L.push('  return 0;');
   L.push('}');
   L.push('');
-  return [{ name: 'api_client.c', language: 'c', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'api_client.c', language: 'c', content: L.join('\n') }], 'c');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2706,6 +2974,7 @@ function genCFiles(project, calls) {
 /* ------------------------------------------------------------------ */
 
 export function genPowerShell(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const names = fnNames(calls);
   const L = [];
@@ -2715,6 +2984,7 @@ export function genPowerShell(project) {
   L.push('');
   L.push(`$BaseUrl = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
   L.push('');
+  L.push(...dtoDefinitions('powershell', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     L.push(`# ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
@@ -2751,7 +3021,7 @@ export function genPowerShell(project) {
     L.push('$data | ConvertTo-Json -Depth 10');
   }
   L.push('');
-  return [{ name: 'api_client.ps1', language: 'powershell', content: L.join('\n') }];
+  return finalizeFiles([{ name: 'api_client.ps1', language: 'powershell', content: L.join('\n') }], 'powershell');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2759,78 +3029,214 @@ export function genPowerShell(project) {
 /* ------------------------------------------------------------------ */
 
 export function genOpenApi(project) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
-  const names = fnNames(calls);
-  const host = urlHost(calls[0]) || 'https://example.com';
+  const primaryHost = dominantHost(calls) || 'https://example.com';
+  let primaryHostname = '';
+  try { primaryHostname = new URL(primaryHost).host; } catch { /* ejemplo */ }
+
   const spec = {
     openapi: '3.0.3',
     info: {
       title: project.name,
-      description: `Cliente API derivado del tráfico capturado con rae-web (modo manual). Fuente: ${project.baseUrl || host}`,
+      description: 'Contrato API derivado del tráfico capturado con rae-web. ' +
+        'Los valores sensibles observados fueron saneados: la autenticación se declara por nombre, sin valores.',
       version: '1.0.0',
     },
-    servers: [{ url: host }],
+    servers: [],
     paths: {},
+    components: {
+      schemas: {
+        Error: {
+          type: 'object',
+          properties: {
+            error: { type: 'string' },
+            message: { type: 'string' },
+            code: { type: 'string' },
+            status: { type: 'integer' },
+          },
+          additionalProperties: true,
+        },
+      },
+      securitySchemes: {},
+    },
   };
-  // F-1: UNA operación por method + plantilla de ruta (misma consolidación
-  // que TS/JS). Antes la clave era urlPath(c) (literal): /api/users/42 y
-  // /api/users/43 generaban DOS paths y el spec declaraba parámetros
-  // {user_id} que no existían en la plantilla → invalid para el validador
-  // oficial ("Path parameter 'user_id' was not resolved").
-  const ctx = fixedSegments(calls);
-  const groups = new Map(); // `${method} ${template}` -> {method, template, calls}
-  for (const c of calls) {
-    const method = c.method.toLowerCase();
+
+  const hosts = [...new Set(calls.map(c => urlHost(c)).filter(Boolean))].sort();
+  spec.servers = (hosts.length ? hosts : [primaryHost]).map(url => ({ url }));
+
+  const usedOperationIds = new Set();
+  const usedSchemaNames = new Set(['Error']);
+  const usedSecurityNames = new Set();
+  const uniqueName = (base, used) => {
+    let name = safeName(base || 'operation');
+    let candidate = name;
+    let n = 2;
+    while (used.has(candidate)) candidate = `${name}_${n++}`;
+    used.add(candidate);
+    return candidate;
+  };
+  const schemaRef = (base, schema) => {
+    if (!schema || !Object.keys(schema).length) return { type: 'object', additionalProperties: true };
+    const name = uniqueName(pascal(base), usedSchemaNames);
+    spec.components.schemas[name] = schema;
+    return { $ref: `#/components/schemas/${name}` };
+  };
+  const contentTypeOf = (call, fallback = 'application/json') => {
+    const raw = String(call.mimeType || '').split(';')[0].trim().toLowerCase();
+    return raw || fallback;
+  };
+  const bodySchema = (samples, base) => {
+    const parsed = samples.map(parseJsonBody).filter(v => v !== undefined);
+    if (parsed.length) return schemaRef(base, schemaFromSamples(parsed));
+    return { type: 'string' };
+  };
+
+  // Una operación por método + host + plantilla, igual que JS/TS. El host
+  // va como server de la operación para no fusionar espejos/terceros.
+  for (const { key, group } of operations(calls)) {
+    const { method: rawMethod, host, tpl } = splitOpKey(key);
+    const method = rawMethod.toLowerCase();
     if (!['get', 'post', 'put', 'delete', 'patch', 'head', 'options'].includes(method)) continue;
-    const tpl = routeTemplate(c, ctx) || '/';
-    const key = `${method} ${tpl}`;
-    if (!groups.has(key)) groups.set(key, { method, template: tpl, calls: [] });
-    groups.get(key).calls.push(c);
-  }
-  for (const { method, template, calls: group } of groups.values()) {
-    const c = group[0];
+    const template = tpl || '/';
+    const first = group[0];
+    const flow = first.flow || classifyFlow(first);
+    const thirdParty = group.some(c => isThirdPartyCall(c, primaryHostname));
+    const resource = template.split('/').filter(Boolean)
+      .filter(seg => !/^\{.+\}$/.test(seg))
+      .filter(seg => !['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest'].includes(seg.toLowerCase()))
+      .slice(-2).join('_') || 'root';
+    const semanticBase = flow !== 'general'
+      ? `${method}_${flow}_${resource}`
+      : `${method}_${resource}`;
+    const operationId = uniqueName(first.endpointName || semanticBase, usedOperationIds);
+
     const item = spec.paths[template] || (spec.paths[template] = {});
-    const op = item[method] || (item[method] = {});
-    op.operationId = names.get(c.id);
-    op.summary = c.endpointName || `${c.method} ${template}`;
-    const params = [];
-    for (const [k, v] of Object.entries(c.query || {})) {
-      params.push({ name: k, in: 'query', required: false, schema: { type: 'string', example: s(v) } });
+    // OpenAPI no permite dos operaciones iguales en el mismo path aunque
+    // cambie el server; si otro host repite ruta+método, se conserva como
+    // operación con sufijo de host en una ruta documentada aparte no es
+    // válido, así que se fusiona y se listan ambos servers.
+    const existing = item[method];
+    if (existing) {
+      existing.servers = [...new Map([...(existing.servers || []), { url: host || primaryHost }]
+        .map(s => [s.url, s])).values()];
+      existing['x-rae-hosts'] = [...new Set([...(existing['x-rae-hosts'] || []), host || primaryHost])];
+      continue;
     }
-    // parámetros de ruta: los mismos nombres con los que routeTemplate
-    // construyó las llaves {param} de la plantilla
-    for (const pp of pathParams(c).filter(p => !ctx.fixedTails.has(p.value))) {
-      params.push({ name: pp.name, in: 'path', required: true, schema: { type: 'string', example: pp.value } });
+
+    const op = {
+      operationId,
+      summary: first.endpointName || `${rawMethod} ${template}`,
+      tags: [flow, ...(thirdParty ? ['terceros'] : [])],
+      'x-rae-flow': flow,
+      'x-rae-third-party': thirdParty,
+      servers: [{ url: host || primaryHost }],
+      parameters: [],
+      responses: {},
+    };
+
+    const markerNames = template.split('/').filter(seg => /^\{.+\}$/.test(seg))
+      .map(seg => seg.slice(1, -1));
+    for (const name of markerNames) {
+      const values = group.flatMap(c => pathParams(c).filter(p => p.name === name).map(p => p.value));
+      op.parameters.push({
+        name, in: 'path', required: true,
+        schema: inferParameterSchema(values),
+      });
     }
-    if (params.length) op.parameters = params;
-    const hs = stableHeaders(c);
-    const authHeader = Object.keys(hs).find(k => /authorization/i.test(k));
-    if (authHeader) {
-      op.security = [{ ApiKeyAuth: [] }];
-      const scheme = (spec.components = spec.components || {}).securitySchemes || (spec.components.securitySchemes = {});
-      scheme.ApiKeyAuth = { type: 'apiKey', in: 'header', name: authHeader };
+    const queryKeys = [...new Set(group.flatMap(c => Object.keys(c.query || {})))].sort();
+    for (const name of queryKeys) {
+      const values = group.map(c => c.query?.[name]).filter(v => v !== undefined);
+      const sensitive = /token|secret|password|api[-_]?key|session|csrf|xsrf|sso|code/i.test(name);
+      op.parameters.push({
+        name, in: 'query',
+        required: group.every(c => name in (c.query || {})),
+        schema: sensitive ? { type: 'string' } : inferParameterSchema(values),
+        ...(sensitive ? { description: 'Valor sensible: se suministra por entorno, nunca se incrusta.' } : {}),
+      });
     }
-    const rb = c.requestBody;
-    if (rb) {
-      op.requestBody = {
-        required: false,
-        content: { [c.requestBodyType === 'json' ? 'application/json' : 'text/plain']: { schema: { type: 'string', example: rb.slice(0, 500) } } },
-      };
-    }
-    const resps = {};
-    for (const g of group) {
-      if (isNoBodyStatus(g)) {
-        // 204/205/304: sin contenido según la especificación OpenAPI
-        resps[String(g.status)] = { description: 'Respuesta observada en el tráfico (sin cuerpo)' };
-      } else {
-        resps[String(g.status ?? 200)] = {
-          description: 'Respuesta observada en el tráfico',
-          content: { [g.mimeType || 'application/json']: { schema: { type: 'string', example: s(g.responseBody).slice(0, 500) } } },
-        };
+    const pagination = paginationInfo(group);
+    if (pagination) op['x-rae-pagination'] = pagination;
+    if (!op.parameters.length) delete op.parameters;
+
+    // Seguridad: solo nombres de cabecera/cookie, jamás valores.
+    const security = [];
+    const headerNames = [...new Set(group.flatMap(c => Object.keys(c.headers || {})))];
+    for (const name of headerNames) {
+      if (/^authorization$/i.test(name)) {
+        spec.components.securitySchemes.BearerAuth = { type: 'http', scheme: 'bearer' };
+        security.push({ BearerAuth: [] });
+      } else if (/api[-_]?key|token|csrf|xsrf/i.test(name)) {
+        const schemeName = uniqueName(`${pascal(name)}Auth`, usedSecurityNames);
+        spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'header', name };
+        security.push({ [schemeName]: [] });
       }
     }
-    op.responses = resps;
+    const cookieNames = [...new Set(group.flatMap(c => Object.keys(c.cookies || {})))];
+    for (const name of cookieNames) {
+      const schemeName = uniqueName(`${pascal(name)}Cookie`, usedSecurityNames);
+      spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'cookie', name };
+      security.push({ [schemeName]: [] });
+    }
+    if (security.length) op.security = security;
+
+    const requestSamples = group.map(c => c.requestBody).filter(Boolean);
+    if (requestSamples.length) {
+      const isJson = group.some(c => c.requestBodyType === 'json' || parseJsonBody(c.requestBody) !== undefined);
+      const isForm = group.some(c => c.requestBodyType === 'form');
+      const media = isJson ? 'application/json'
+        : isForm ? 'application/x-www-form-urlencoded' : 'text/plain';
+      let schema;
+      if (isJson) schema = bodySchema(requestSamples, `${operationId}Request`);
+      else if (isForm) {
+        const fields = {};
+        for (const sample of requestSamples) {
+          for (const [k, v] of new URLSearchParams(sample)) {
+            (fields[k] ||= []).push(v);
+          }
+        }
+        schema = schemaRef(`${operationId}Request`, {
+          type: 'object',
+          properties: Object.fromEntries(Object.entries(fields).map(([k, vals]) => [k,
+            /token|secret|password|api[-_]?key|session|csrf|xsrf|sso|code|email/i.test(k)
+              ? { type: 'string' } : inferParameterSchema(vals)])),
+          additionalProperties: true,
+        });
+      } else schema = { type: 'string' };
+      op.requestBody = { required: false, content: { [media]: { schema } } };
+    }
+
+    const byStatus = new Map();
+    for (const call of group) {
+      const status = String(call.status ?? 200);
+      if (!byStatus.has(status)) byStatus.set(status, []);
+      byStatus.get(status).push(call);
+    }
+    for (const [status, statusCalls] of [...byStatus.entries()].sort()) {
+      if (statusCalls.every(isNoBodyStatus)) {
+        op.responses[status] = { description: 'Respuesta sin cuerpo' };
+        continue;
+      }
+      const media = contentTypeOf(statusCalls[0]);
+      const samples = statusCalls.map(c => c.responseBody).filter(Boolean);
+      const schema = media.includes('json')
+        ? bodySchema(samples, `${operationId}Response${status}`)
+        : { type: 'string' };
+      op.responses[status] = {
+        description: Number(status) >= 400 ? 'Error observado' : 'Respuesta observada',
+        content: { [media]: { schema } },
+      };
+    }
+    if (!Object.keys(op.responses).some(s => Number(s) >= 400)) {
+      op.responses.default = {
+        description: 'Error',
+        content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+      };
+    }
+    item[method] = op;
   }
+
+  if (!Object.keys(spec.components.securitySchemes).length) delete spec.components.securitySchemes;
   return [{ name: 'openapi.json', language: 'json', content: JSON.stringify(spec, null, 2) }];
 }
 
@@ -2854,6 +3260,7 @@ export const GENERATORS = {
 
 /** Genera el README del paquete generado. */
 export function genReadme(project, langId) {
+  project = safeProject(project);
   const calls = project.selectedCalls;
   const g = GENERATORS[langId] || { label: langId };
   const L = [];
@@ -3033,7 +3440,7 @@ export function genReadme(project, langId) {
     L.push(`- Los endpoints con estado **${[...new Set(noBody.map(c => c.status))].join(', ')}** responden sin cuerpo: la función devuelve ${noneWord} sin intentar leer la respuesta.`);
   }
   if (anyAuth) {
-    L.push('- Las credenciales detectadas viajan incrustadas en el código (convención rae: cero configuración). Si expiran, vuelve a capturar el tráfico y regenera.');
+    L.push('- Las credenciales detectadas NO viajan incrustadas: el cliente lee referencias `RAE_*` desde variables de entorno. Configúralas en tu entorno; nunca las pegues en el código generado.');
   }
   L.push('- Si el sitio rediseña su frontend, este cliente **no se rompe por eso**: consume la misma API que la web (la ventaja sobre un scraper). Sí se rompe si la **API** cambia de forma: \`ApiValidationError\` te lo avisa en vez de devolver datos incorrectos.');
   if (langId === 'typescript' || langId === 'javascript') {
@@ -3112,6 +3519,7 @@ export function genReadme(project, langId) {
 
 /** Empaqueta proyecto + todos los archivos generados en un solo objeto exportable. */
 export function genBundle(project, langIds) {
+  project = safeProject(project);
   const files = [];
   for (const id of langIds) {
     const g = GENERATORS[id];

@@ -7,7 +7,7 @@
  * los usuarios se quedan con los assets viejos de su caché (cache-first)
  * aunque el servidor ya sirva los nuevos.
  */
-const CACHE = 'rae-web-v12';
+const CACHE = 'rae-web-v13';
 const ASSETS = [
   './',
   './index.html',
@@ -17,6 +17,9 @@ const ASSETS = [
   './js/core/parsers.js',
   './js/core/codegen.js',
   './js/core/zip.js',
+  './js/core/fixtures-tools.js',
+  './js/core/sanitize.js',
+  './js/core/schema.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',

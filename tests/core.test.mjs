@@ -58,7 +58,7 @@ test('parseCurl: GET con query y auth', () => {
   const c = r.calls[0];
   assert.equal(c.method, 'GET');
   assert.equal(c.url, 'https://api.tienda.dev/v1/products?limit=5&category=tools');
-  assert.equal(c.headers['Authorization'], 'Bearer abc123');
+  assert.equal(c.headers['Authorization'], 'Bearer __RAE_ENV_AUTHORIZATION__');
   assert.deepEqual(c.query, { limit: '5', category: 'tools' });
   assert.equal(r.errors.length, 0);
 });
@@ -76,7 +76,7 @@ test('parseCurl: cookies, -G y -u', () => {
   const c = r.calls[0];
   assert.equal(c.method, 'GET');
   assert.ok(c.url.includes('q=hola'));
-  assert.deepEqual(c.cookies, { sid: 'abc', tema: 'oscuro' });
+  assert.deepEqual(c.cookies, { sid: '__RAE_ENV_SID__', tema: '__RAE_ENV_TEMA__' });
   assert.ok(c.headers['Authorization'].startsWith('Basic '));
 });
 
@@ -92,7 +92,7 @@ test('parseCurl: entrada vacía', () => {
 
 test('parseCurl: multilínea con backslashes', () => {
   const r = parseCurl(`curl 'https://x.com/api/v2/data' \\\n  -H 'X-Token: 1' \\\n  -H 'Accept: json'`);
-  assert.equal(r.calls[0].headers['X-Token'], '1');
+  assert.equal(r.calls[0].headers['X-Token'], '__RAE_ENV_X_TOKEN__');
 });
 
 /* ------------------------- parser HAR ------------------------- */
@@ -132,7 +132,7 @@ test('parseHar: extrae llamadas y omite imágenes', () => {
   assert.equal(r.calls.length, 1);
   const c = r.calls[0];
   assert.equal(c.status, 200);
-  assert.equal(c.headers['Authorization'], 'Bearer tok1');
+  assert.equal(c.headers['Authorization'], 'Bearer __RAE_ENV_AUTHORIZATION__');
   assert.deepEqual(c.query, { limit: '3' });
   assert.equal(c.responseBody, '{"items":[1,2,3]}');
 });
@@ -193,7 +193,7 @@ test('generador Python produce código ejecutable en estructura', () => {
   assert.ok(code.includes('import requests'));
   assert.ok(code.includes('def get_v1_products('));
   assert.ok(code.includes('def post_cart_add('));
-  assert.ok(code.includes('Bearer tok-1'));
+  assert.ok(code.includes('os.environ.get("RAE_AUTHORIZATION"'));
   assert.ok(code.includes('json=payload'));
 });
 
@@ -340,8 +340,8 @@ test('generador OpenAPI 3.0 válido en campos clave', () => {
   assert.equal(spec.openapi, '3.0.3');
   assert.ok(spec.paths['/v1/products'].get);
   assert.ok(spec.paths['/v1/cart/add'].post);
-  assert.equal(spec.paths['/v1/products'].get.operationId, 'get_v1_products');
-  assert.ok(spec.components.securitySchemes.ApiKeyAuth);
+  assert.equal(spec.paths['/v1/products'].get.operationId, 'get_products');
+  assert.ok(spec.components.securitySchemes.BearerAuth); assert.equal(spec.components.securitySchemes.BearerAuth.scheme, 'bearer');
 });
 
 test('generadores: nombres únicos ante endpoints duplicados', () => {
@@ -373,7 +373,7 @@ test('generadores: POST JSON sin Content-Type lo añade', () => {
 test('genReadme documenta endpoints', () => {
   const md = genReadme(project, 'python')[0].content;
   assert.ok(md.includes('/v1/products'));
-  assert.ok(md.includes('Bearer tok-1'.slice(0, 10)));
+  assert.ok(md.includes('valor por entorno (saneado)'));
 });
 
 test('genReadme: 204 documentado y sin advertencias de credenciales inexistentes', () => {
@@ -633,7 +633,7 @@ test('S-4: parseHar con method malicioso produce un method saneado', () => {
 
 test('A-1: objeto plano del servidor se hidrata a HttpCall (toJSON y generador)', () => {
   // simula la secuencia de importResult: proyecto con 1 HttpCall real +
-  // concatenación de objetos planos (los que devuelve GET /api/capture/{sid})
+  // concatenación de objetos planos importados
   const real = new HttpCall({ method: 'GET', url: 'https://a.dev/api/products?limit=5',
     status: 200, mimeType: 'application/json', responseBody: '{"items": []}' });
   const plain = { id: 'srv1', method: 'GET', url: 'https://a.dev/api/users/42',
@@ -882,7 +882,10 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   for (const f of files) writeFileSync(join(dir, f.name), f.content);
   const mod = await import('file://' + join(dir, 'api_client.mjs'));
   let calls = 0;
-  const when = new Date(Date.now() + 900).toUTCString(); // ~+900 ms (margen por desfase de reloj)
+  // La fecha HTTP tiene resolución de 1 s (toUTCString trunca los ms):
+  // alinear a un segundo entero futuro para que la espera sea determinista
+  // (~1,5-2,5 s) y nunca quede en el pasado según el ms actual.
+  const when = new Date(Math.ceil((Date.now() + 1500) / 1000) * 1000).toUTCString();
   const fetchImpl = async () => {
     calls++;
     if (calls === 1) return { ok: false, status: 429,
@@ -896,7 +899,7 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   assert.ok(out && out.ok === true, 'reintenta tras 429 con Retry-After fecha');
   // umbral 150 ms: > backoff base del 1.er reintento (~400-650 ms) no aplica;
   // con fecha válida debe esperar la fecha, no el backoff mínimo
-  assert.ok(waited >= 150, `esperó la fecha HTTP (~900 ms), no 0 ms: ${waited} ms`);
+  assert.ok(waited >= 1000, `esperó la fecha HTTP (~1,5-2,5 s), no 0 ms: ${waited} ms`);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1206,8 +1209,11 @@ test('R7-1: suite con 18 pruebas — flag global, independencia instancia/global
   // NODE_OPTIONS heredado haría que node:test se ejecute recursivamente dentro
   // de este test: se limpia el entorno para que la suite hija corra standalone
   const t = spawnSync('npx', ['tsx', '--test', 'client_behavior.test.ts'], { cwd: dir, encoding: 'utf-8', timeout: 180000, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
-  assert.ok((t.stdout + t.stderr).includes('ℹ pass 18'), '18/18 en verde: ' + (t.stdout + t.stderr).slice(-400));
-  assert.ok((t.stdout + t.stderr).includes('ℹ fail 0'), 'cero fallos');
+  // Node 22 reporta TAP («# pass 18») y Node 24 spec («ℹ pass 18»): aceptar ambos
+  const outSuite = t.stdout + t.stderr;
+  assert.equal(t.status, 0, 'suite hija exit 0: ' + outSuite.slice(-400));
+  assert.ok(/(?:ℹ|#) pass 18/.test(outSuite), '18/18 en verde: ' + outSuite.slice(-400));
+  assert.ok(/(?:ℹ|#) fail 0/.test(outSuite), 'cero fallos');
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1296,13 +1302,14 @@ test('R8-3: la variante MJS de check_fixture tampoco traga errores', () => {
   assert.ok(cf.includes('en vivo:'), 'reporta el error en vivo');
 });
 
-test('R8-4: test_local endurecido: asserts de forma, no () => true', async () => {
-  const fs = await import('node:fs');
-  const tl = fs.readFileSync('/home/z/my-project/scripts/test_local.ts', 'utf-8');
-  assert.ok(!tl.includes(", () => true"), 'sin comprobaciones que aceptan cualquier resultado');
-  assert.ok(tl.includes('Array.isArray'), 'comprueba la forma de reactions []');
-  assert.ok(/r3.{0,20}=== 5/.test(tl), 'comprueba el valor del objeto reactions');
-  assert.ok(tl.includes('v instanceof ApiValidationError'), 'sigue verificando el error de contrato');
+test('R8-4: suite generada endurecida: asserts de forma, no () => true', () => {
+  const p = new Project({ name: 'T', calls: [
+    new HttpCall({ method: 'GET', url: 'https://a.dev/api/x', status: 200,
+      mimeType: 'application/json', responseBody: '{"reactions":[],"my":[]}' }),
+  ]});
+  const suite = GENERATORS.typescript.gen(p).find(f => f.name === 'client_behavior.test.ts').content;
+  assert.ok(!suite.includes(', () => true'), 'sin comprobaciones que aceptan cualquier resultado');
+  assert.ok(suite.includes('assert'), 'la suite generada usa asserts reales');
 });
 
 
@@ -1424,7 +1431,7 @@ test('R10-3: query params de ESCRITURAS van null (efímeros), lecturas intactas'
   assert.ok(/postGd\w*\(\{ md = null, fc = null/.test(api), 'tokens de la escritura = null');
   assert.ok(/md\?: string \| null/.test(api), 'anotación string | null para efímeros');
   // lectura: valores observados como default
-  assert.ok(/getApiMangas\w*\(\{ genre = "18", token = "xyz"/.test(api), 'lectura conserva sus query como default');
+  assert.ok(/getApiMangas\w*\(\{ genre = "18", token = \(globalThis\.process/.test(api), 'lectura conserva query no sensible y token por entorno'); assert.ok(!api.includes('"xyz"'));
 });
 
 test('R10-4: README — host por defecto = dominante + sección Hosts externos', () => {

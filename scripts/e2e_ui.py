@@ -12,7 +12,7 @@ Flujo completo del usuario con evidencia:
  9. Guardar proyecto y verlo en Guardados.
 10. Capturas de pantalla en cada paso (evidencia).
 
-Salida: PASS/FAIL + capturas en /home/z/my-project/download/e2e-ui/
+Salida: PASS/FAIL + capturas en /tmp/rae-e2e-ui/
 """
 import json
 import os
@@ -23,8 +23,8 @@ import io
 
 from playwright.sync_api import sync_playwright
 
-APP_DIR = "/home/z/my-project/work/rae-web/repo/docs"
-SHOTS = "/home/z/my-project/download/e2e-ui"
+APP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs")
+SHOTS = "/tmp/rae-e2e-ui"
 PORT = 8923
 
 os.makedirs(SHOTS, exist_ok=True)
@@ -235,13 +235,13 @@ def main():
           return {
             keys,
             active,
-            hasV12: keys.includes('rae-web-v12'),
-            oldGone: !keys.some(k => k !== 'rae-web-v12' && k.startsWith('rae-web-v')),
+            hasV13: keys.includes('rae-web-v13'),
+            oldGone: !keys.some(k => k !== 'rae-web-v13' && k.startsWith('rae-web-v')),
             codegenRev10: codegen.includes('ApiHostError'),
           };
         }""")
-        check("21. SW activo con caché rae-web-v12 (bump de la rev10)",
-              sw_ok.get("hasV12") and sw_ok.get("oldGone") and sw_ok.get("active") == "activated",
+        check("21. SW activo con caché rae-web-v13 (sin servidor de captura)",
+              sw_ok.get("hasV13") and sw_ok.get("oldGone") and sw_ok.get("active") == "activated",
               f"keys={sw_ok.get('keys')} active={sw_ok.get('active')}")
         check("22. el codegen.js servido desde la caché ES la rev10 (ApiHostError dentro)",
               sw_ok.get("codegenRev10"), "el generador cacheado no lleva la rev10")
