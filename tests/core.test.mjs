@@ -1446,3 +1446,59 @@ test('R10-4: README — host por defecto = dominante + sección Hosts externos',
   assert.ok(md.includes('cdn.b.dev') && md.includes('NO las redirige'), 'advertencia de no-redirección');
   assert.ok(/\| 1 \| `\w+` \| GET \| `\/api\/x` \| `a\.dev` \|/.test(md), 'tabla MD con columna Host');
 });
+
+/* ------------- regresión: HAR real multi-host sin cuerpos ------------- */
+
+test('HAR sin cuerpos de respuesta: JSON preselecciona, beacon text/plain no', () => {
+  const har = { log: { entries: [
+    { request: { method: 'GET', url: 'https://sitio.dev/api/series?page=1', headers: [], queryString: [{ name: 'page', value: '1' }], cookies: [] },
+      response: { status: 200, headers: [], content: { size: 12345, mimeType: 'application/json' } } },
+    { request: { method: 'POST', url: 'https://analytics.dev/api/event', headers: [], queryString: [], cookies: [],
+        postData: { mimeType: 'text/plain', text: '{"n":"pageview"}' } },
+      response: { status: 202, headers: [], content: { size: 2, mimeType: 'text/plain' } } },
+  ] } };
+  const r = parseHar(JSON.stringify(har));
+  assert.equal(r.calls.length, 2);
+  assert.equal(r.calls[0].selected, true, 'JSON sin cuerpo preseleccionado');
+  assert.equal(r.calls[1].selected, false, 'beacon text/plain sin cuerpo no preseleccionado');
+});
+
+test('multi-host: generadores por llamada no remapean otro host al BASE_URL', () => {
+  const mk = (u) => new HttpCall({ method: 'GET', url: u, status: 200, mimeType: 'application/json', responseBody: '{"ok":true}' });
+  const p = new Project({ name: 'T', calls: [
+    mk('https://a.dev/api/x'), mk('https://a.dev/api/y'), mk('https://espejo.dev/api/x'),
+  ] });
+  for (const lang of ['python', 'go', 'java', 'csharp', 'php', 'ruby', 'c', 'powershell']) {
+    const content = GENERATORS[lang].gen(p).map(f => f.content).join('\n');
+    assert.ok(content.includes('https://espejo.dev'), `${lang}: URL absoluta del espejo`);
+    assert.ok(content.includes('https://a.dev'), `${lang}: base dominante a.dev`);
+  }
+});
+
+test('OpenAPI multi-host: un solo esquema cookie y unión de parámetros al fusionar', () => {
+  const mk = (u, query) => new HttpCall({
+    method: 'GET', url: u, query, status: 200, mimeType: 'application/json',
+    responseBody: '{"data":[]}', cookies: { 'sesion-ficticia': 'valor-ficticio' },
+  });
+  const p = new Project({ name: 'T', calls: [
+    mk('https://a.dev/api/series?page=1', { page: '1' }),
+    mk('https://espejo.dev/api/series?page=1&genres=3', { page: '1', genres: '3' }),
+  ] });
+  const spec = JSON.parse(GENERATORS.openapi.gen(p)[0].content);
+  const schemes = Object.keys(spec.components.securitySchemes);
+  assert.equal(schemes.length, 1, `un solo esquema, no duplicados: ${schemes}`);
+  const op = spec.paths['/api/series'].get;
+  const params = Object.fromEntries(op.parameters.map(x => [x.name, x.required]));
+  assert.deepEqual(params, { page: true, genres: false }, 'unión de parámetros de ambos hosts');
+  assert.equal(op.servers.length, 2, 'ambos servers listados');
+  assert.ok(!JSON.stringify(spec).includes('valor-ficticio'), 'sin valores de cookie');
+});
+
+test('README Python: ejemplo con funciones snake_case reales, sin prometer consolidación', () => {
+  const mk = (u) => new HttpCall({ method: 'GET', url: u, status: 200, mimeType: 'application/json', responseBody: '{"data":[]}' });
+  const p = new Project({ name: 'T', calls: [mk('https://a.dev/api/series'), mk('https://a.dev/api/series')] });
+  const md = genReadme(p, 'python')[0].content;
+  assert.ok(md.includes('from api_client import get_api_series'), 'ejemplo snake_case');
+  assert.ok(!md.includes('getApiSeries'), 'sin camelCase inexistente en Python');
+  assert.ok(md.includes('una función por llamada'), 'no promete consolidación en Python');
+});

@@ -265,6 +265,22 @@ function splitOpKey(key) {
 /** R9: host dominante entre las llamadas (frecuencia), como guessBaseUrl.
  * Con mezcla de hosts (iframes/CDN), usar calls[0] ponía el BASE_URL en un
  * host minoritario y casi TODAS las funciones quedaban con URL absoluta. */
+/** Base común de los generadores por llamada: host dominante (como JS/TS). */
+function baseOrigin(calls) {
+  return (calls.length && (dominantHost(calls) || urlHost(calls[0]))) || 'https://example.com';
+}
+
+/**
+ * R9 también para los generadores por llamada (Python/Go/Java/C#/PHP/Ruby/
+ * C/PowerShell): una llamada de OTRO host (espejo, iframe, CDN) debe llevar
+ * su URL absoluta; pegarla al BASE_URL la remapeaba en silencio al host
+ * principal. Devuelve la URL absoluta literal, o null si es del host base.
+ */
+function absoluteUrl(c, base) {
+  const h = urlHost(c);
+  return h && h !== base ? h + urlPath(c) + qsLiteral(c) : null;
+}
+
 function dominantHost(calls) {
   const counts = {};
   for (const c of calls) {
@@ -602,15 +618,18 @@ export function genPython(project) {
         }).join('/')
       : null;
     if (ppTemplate) L.push(`    path = f"${ppTemplate}"`);
+    // R9: llamada de otro host → su origen literal, no BASE_URL.
+    const origin = urlHost(c) && urlHost(c) !== host ? urlHost(c) : null;
+    const prefix = origin ? origin : '{BASE_URL}';
     if (qk.length) {
       const am = argMapper(qk);
       L.push(`    query = urlencode({${qk.map(k => `${pyStr(k)}: ${am.get(k)}`).join(', ')}})`);
-      if (ppTemplate) L.push('    url = f"{BASE_URL}{path}?{query}"');
-      else L.push(`    url = f"{BASE_URL}${urlPath(c)}?{query}"`);
+      if (ppTemplate) L.push(`    url = f"${prefix}{path}?{query}"`);
+      else L.push(`    url = f"${prefix}${urlPath(c)}?{query}"`);
     } else if (ppTemplate) {
-      L.push('    url = f"{BASE_URL}{path}"');
+      L.push(`    url = f"${prefix}{path}"`);
     } else {
-      L.push(`    url = f"{BASE_URL}${urlPath(c)}"`);
+      L.push(`    url = f"${prefix}${urlPath(c)}"`);
     }
     const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
@@ -2552,7 +2571,8 @@ export function genGo(project) {
   if (hasBody) L.push('\t"strings"');
   L.push(')');
   L.push('');
-  L.push(`const baseURL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
+  const base = baseOrigin(calls);
+  L.push(`const baseURL = ${JSON.stringify(base)}`);
   L.push('');
   L.push('var client = &http.Client{}');
   L.push('');
@@ -2563,7 +2583,8 @@ export function genGo(project) {
     L.push(`func ${fn}() (string, error) {`);
     const body = c.requestBody;
     const bodyArg = body ? `strings.NewReader(${JSON.stringify(body)})` : 'nil';
-    L.push(`\treq, err := http.NewRequest(${JSON.stringify(c.method)}, baseURL+${JSON.stringify(urlPath(c) + qsLiteral(c))}, ${bodyArg})`);
+    const abs = absoluteUrl(c, base);
+    L.push(`\treq, err := http.NewRequest(${JSON.stringify(c.method)}, ${abs ? JSON.stringify(abs) : `baseURL+${JSON.stringify(urlPath(c) + qsLiteral(c))}`}, ${bodyArg})`);
     L.push('\tif err != nil {');
     L.push('\t\treturn "", err');
     L.push('\t}');
@@ -2632,7 +2653,8 @@ function genJavaFiles(project, calls) {
   L.push('import java.time.Duration;');
   L.push('');
   L.push(`public class ${cls} {`);
-  L.push(`    private static final String BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
+  const base = baseOrigin(calls);
+  L.push(`    private static final String BASE_URL = ${JSON.stringify(base)};`);
   L.push('    private static final HttpClient HTTP = HttpClient.newBuilder()');
   L.push('            .connectTimeout(Duration.ofSeconds(30))');
   L.push('            .build();');
@@ -2643,7 +2665,8 @@ function genJavaFiles(project, calls) {
     L.push(`    /** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
     L.push(`    public static String ${fn}() throws Exception {`);
     const hs = headersWithBodyType(c);
-    L.push(`        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}))`);
+    const abs = absoluteUrl(c, base);
+    L.push(`        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(${abs ? JSON.stringify(abs) : `BASE_URL + ${JSON.stringify(urlPath(c) + qsLiteral(c))}`}))`);
     L.push('                .timeout(Duration.ofSeconds(30))');
     for (const [k, v] of Object.entries(hs)) {
       L.push(`                .header(${JSON.stringify(k)}, ${JSON.stringify(s(v))})`);
@@ -2694,7 +2717,8 @@ export function genCSharp(project) {
   L.push('');
   L.push('public class ApiClient');
   L.push('{');
-  L.push(`    private const string BaseUrl = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
+  const base = baseOrigin(calls);
+  L.push(`    private const string BaseUrl = ${JSON.stringify(base)};`);
   L.push('    private static readonly HttpClient Http = new HttpClient();');
   L.push('');
   // DTOs al final del archivo, fuera de ApiClient.
@@ -2706,7 +2730,8 @@ export function genCSharp(project) {
     L.push('    {');
     L.push('        using var req = new HttpRequestMessage(');
     L.push(`            new HttpMethod(${JSON.stringify(c.method)}),`);
-    L.push(`            BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))});`);
+    const abs = absoluteUrl(c, base);
+    L.push(`            ${abs ? JSON.stringify(abs) : `BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}`});`);
     const hs = stableHeaders(c);
     for (const [k, v] of Object.entries(hs)) {
       L.push(`        req.Headers.TryAddWithoutValidation(${JSON.stringify(k)}, ${JSON.stringify(s(v))});`);
@@ -2753,14 +2778,18 @@ export function genPHP(project) {
   L.push(`// Proyecto: ${project.name}`);
   L.push('// Cada función replica una llamada observada (query y cuerpo literales).');
   L.push('');
-  L.push(`$BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')};`);
+  const base = baseOrigin(calls);
+  L.push(`$BASE_URL = ${JSON.stringify(base)};`);
   L.push('');
   L.push(...dtoDefinitions('php', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     L.push(`/** ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}. */`);
     L.push(`function ${fn}(string $baseUrl = '%%BASE%%'): string {`);
-    L.push(`    $url = ($baseUrl === '%%BASE%%' ? $GLOBALS['BASE_URL'] : $baseUrl) . ${JSON.stringify(urlPath(c) + qsLiteral(c))};`);
+    const abs = absoluteUrl(c, base);
+    L.push(abs
+      ? `    $url = ${JSON.stringify(abs)}; // otro host: URL absoluta (R9)`
+      : `    $url = ($baseUrl === '%%BASE%%' ? $GLOBALS['BASE_URL'] : $baseUrl) . ${JSON.stringify(urlPath(c) + qsLiteral(c))};`);
     const hs = headersWithBodyType(c);
     L.push('    $headers = [');
     for (const [k, v] of Object.entries(hs)) L.push(`        ${JSON.stringify(k + ': ' + s(v))},`);
@@ -2812,14 +2841,16 @@ export function genRuby(project) {
   L.push('require "json"');
   L.push('require "uri"');
   L.push('');
-  L.push(`BASE_URL = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
+  const base = baseOrigin(calls);
+  L.push(`BASE_URL = ${JSON.stringify(base)}`);
   L.push('');
   L.push(...dtoDefinitions('ruby', calls, names));
   for (const c of calls) {
     const fn = names.get(c.id);
     L.push(`# ${c.method} ${urlPath(c)} — estado observado ${c.status ?? '?'}`);
     L.push(`def ${fn}`);
-    L.push(`  uri = URI.join(BASE_URL + "/", ${JSON.stringify(urlPath(c) + qsLiteral(c))})`);
+    const abs = absoluteUrl(c, base);
+    L.push(`  uri = URI.join(BASE_URL + "/", ${JSON.stringify(abs || (urlPath(c) + qsLiteral(c)))})`);
     const hs = headersWithBodyType(c);
     L.push(`  req = Net::HTTP::${rubyClassForMethod(c.method)}.new(uri)`);
     for (const [k, v] of Object.entries(hs)) {
@@ -2878,7 +2909,8 @@ function genCFiles(project, calls) {
   L.push('#include <string.h>');
   L.push('#include <curl/curl.h>');
   L.push('');
-  L.push(`#define BASE_URL ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
+  const base = baseOrigin(calls);
+  L.push(`#define BASE_URL ${JSON.stringify(base)}`);
   L.push('');
   L.push(...dtoDefinitions('c', calls, names));
   L.push('struct mem { char *data; size_t size; };');
@@ -2912,7 +2944,8 @@ function genCFiles(project, calls) {
     L.push('  struct mem m = {0};');
     L.push('  m.data = malloc(1);');
     L.push('  m.data[0] = 0;');
-    L.push(`  curl_easy_setopt(curl, CURLOPT_URL, rae_join(BASE_URL, "${escBs(urlPath(c) + qsLiteral(c))}"));`);
+    const otherOrigin = urlHost(c) && urlHost(c) !== base ? urlHost(c) : null;
+    L.push(`  curl_easy_setopt(curl, CURLOPT_URL, rae_join(${otherOrigin ? JSON.stringify(otherOrigin) : 'BASE_URL'}, "${escBs(urlPath(c) + qsLiteral(c))}"));`);
     const hs = headersWithBodyType(c);
     if (Object.keys(hs).length) {
       L.push('  struct curl_slist *hs = NULL;');
@@ -2982,7 +3015,8 @@ export function genPowerShell(project) {
   L.push(`# Proyecto: ${project.name}`);
   L.push('# Requiere PowerShell 7+ (pwsh).');
   L.push('');
-  L.push(`$BaseUrl = ${JSON.stringify(urlHost(calls[0]) || 'https://example.com')}`);
+  const base = baseOrigin(calls);
+  L.push(`$BaseUrl = ${JSON.stringify(base)}`);
   L.push('');
   L.push(...dtoDefinitions('powershell', calls, names));
   for (const c of calls) {
@@ -3002,9 +3036,13 @@ export function genPowerShell(project) {
     const body = c.requestBody;
     L.push('    try {');
     if (body) {
-      L.push(`        $resp = Invoke-RestMethod -Uri ($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}) -Method ${c.method} -Headers $headers -Body ${JSON.stringify(body)} -ContentType ${JSON.stringify(c.requestBodyType === 'json' ? 'application/json' : 'text/plain')} -ErrorAction Stop`);
+      const abs = absoluteUrl(c, base);
+      const uri = abs ? JSON.stringify(abs) : `($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))})`;
+      L.push(`        $resp = Invoke-RestMethod -Uri ${uri} -Method ${c.method} -Headers $headers -Body ${JSON.stringify(body)} -ContentType ${JSON.stringify(c.requestBodyType === 'json' ? 'application/json' : 'text/plain')} -ErrorAction Stop`);
     } else {
-      L.push(`        $resp = Invoke-RestMethod -Uri ($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))}) -Method ${c.method} -Headers $headers -ErrorAction Stop`);
+      const abs = absoluteUrl(c, base);
+      const uri = abs ? JSON.stringify(abs) : `($BaseUrl + ${JSON.stringify(urlPath(c) + qsLiteral(c))})`;
+      L.push(`        $resp = Invoke-RestMethod -Uri ${uri} -Method ${c.method} -Headers $headers -ErrorAction Stop`);
     }
     L.push('    } catch {');
     L.push('        Write-Error $_.Exception.Message');
@@ -3068,6 +3106,7 @@ export function genOpenApi(project) {
   const usedOperationIds = new Set();
   const usedSchemaNames = new Set(['Error']);
   const usedSecurityNames = new Set();
+  const securitySchemeCache = new Map(); // (in+nombre) -> schemeName: una sola vez en components
   const uniqueName = (base, used) => {
     let name = safeName(base || 'operation');
     let candidate = name;
@@ -3113,16 +3152,9 @@ export function genOpenApi(project) {
 
     const item = spec.paths[template] || (spec.paths[template] = {});
     // OpenAPI no permite dos operaciones iguales en el mismo path aunque
-    // cambie el server; si otro host repite ruta+método, se conserva como
-    // operación con sufijo de host en una ruta documentada aparte no es
-    // válido, así que se fusiona y se listan ambos servers.
+    // cambie el server; si otro host repite ruta+método se fusiona (abajo,
+    // tras construir la operación) y se listan ambos servers.
     const existing = item[method];
-    if (existing) {
-      existing.servers = [...new Map([...(existing.servers || []), { url: host || primaryHost }]
-        .map(s => [s.url, s])).values()];
-      existing['x-rae-hosts'] = [...new Set([...(existing['x-rae-hosts'] || []), host || primaryHost])];
-      continue;
-    }
 
     const op = {
       operationId,
@@ -3131,6 +3163,7 @@ export function genOpenApi(project) {
       'x-rae-flow': flow,
       'x-rae-third-party': thirdParty,
       servers: [{ url: host || primaryHost }],
+      'x-rae-hosts': [host || primaryHost],
       parameters: [],
       responses: {},
     };
@@ -3167,16 +3200,24 @@ export function genOpenApi(project) {
         spec.components.securitySchemes.BearerAuth = { type: 'http', scheme: 'bearer' };
         security.push({ BearerAuth: [] });
       } else if (/api[-_]?key|token|csrf|xsrf/i.test(name)) {
-        const schemeName = uniqueName(`${pascal(name)}Auth`, usedSecurityNames);
-        spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'header', name };
-        security.push({ [schemeName]: [] });
+        const cacheKey = `header:${name.toLowerCase()}`;
+        if (!securitySchemeCache.has(cacheKey)) {
+          const schemeName = uniqueName(`${pascal(name)}Auth`, usedSecurityNames);
+          spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'header', name };
+          securitySchemeCache.set(cacheKey, schemeName);
+        }
+        security.push({ [securitySchemeCache.get(cacheKey)]: [] });
       }
     }
     const cookieNames = [...new Set(group.flatMap(c => Object.keys(c.cookies || {})))];
     for (const name of cookieNames) {
-      const schemeName = uniqueName(`${pascal(name)}Cookie`, usedSecurityNames);
-      spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'cookie', name };
-      security.push({ [schemeName]: [] });
+      const cacheKey = `cookie:${name.toLowerCase()}`;
+      if (!securitySchemeCache.has(cacheKey)) {
+        const schemeName = uniqueName(`${pascal(name)}Cookie`, usedSecurityNames);
+        spec.components.securitySchemes[schemeName] = { type: 'apiKey', in: 'cookie', name };
+        securitySchemeCache.set(cacheKey, schemeName);
+      }
+      security.push({ [securitySchemeCache.get(cacheKey)]: [] });
     }
     if (security.length) op.security = security;
 
@@ -3233,7 +3274,44 @@ export function genOpenApi(project) {
         content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
       };
     }
-    item[method] = op;
+    if (existing) {
+      // Fusión multi-host: unión de servers/hosts/parámetros/respuestas/
+      // seguridad. Un parámetro que solo aparece en un host deja de ser
+      // required; las respuestas nuevas por estado se añaden.
+      existing.servers = [...new Map([...(existing.servers || []), ...(op.servers || [])]
+        .map(s => [s.url, s])).values()];
+      existing['x-rae-hosts'] = [...new Set([...(existing['x-rae-hosts'] || []),
+        ...(op['x-rae-hosts'] || [host || primaryHost])])];
+      const byParam = new Map((existing.parameters || []).map(prm => [`${prm.in}:${prm.name}`, prm]));
+      for (const prm of op.parameters || []) {
+        const k = `${prm.in}:${prm.name}`;
+        if (byParam.has(k)) {
+          const prev = byParam.get(k);
+          prev.required = Boolean(prev.required && prm.required);
+        } else {
+          byParam.set(k, { ...prm, required: prm.in === 'path' ? true : false });
+        }
+      }
+      // parámetros que el otro host no tenía tampoco son required en todos
+      const opKeys = new Set((op.parameters || []).map(prm => `${prm.in}:${prm.name}`));
+      for (const [k, prm] of byParam) if (!opKeys.has(k) && prm.in !== 'path') prm.required = false;
+      existing.parameters = [...byParam.values()];
+      if (!existing.parameters.length) delete existing.parameters;
+      for (const [status, resp] of Object.entries(op.responses || {})) {
+        if (!existing.responses[status]) existing.responses[status] = resp;
+      }
+      if (op.security?.length) {
+        const seenSec = new Set((existing.security || []).map(x => Object.keys(x)[0]));
+        existing.security = [...(existing.security || []),
+          ...op.security.filter(x => !seenSec.has(Object.keys(x)[0]))];
+      }
+      if (!existing.requestBody && op.requestBody) existing.requestBody = op.requestBody;
+      if (!existing['x-rae-pagination'] && op['x-rae-pagination']) {
+        existing['x-rae-pagination'] = op['x-rae-pagination'];
+      }
+    } else {
+      item[method] = op;
+    }
   }
 
   if (!Object.keys(spec.components.securitySchemes).length) delete spec.components.securitySchemes;
@@ -3274,7 +3352,10 @@ export function genReadme(project, langId) {
   const ctx0 = fixedSegments(calls);
   L.push('## Operaciones');
   L.push('');
-  L.push(`Este cliente expone **${ops.length} operaciones** (funciones exportadas y métodos de \`ApiClient\`), consolidadas desde las ${calls.length} llamadas capturadas. Las que comparten método y plantilla de ruta se unen en una sola función con la unión de sus parámetros.`);
+  const consolidated = ['javascript', 'typescript', 'openapi'].includes(langId);
+  L.push(consolidated
+    ? `Este cliente expone **${ops.length} operaciones** (funciones exportadas y métodos de \`ApiClient\`), consolidadas desde las ${calls.length} llamadas capturadas. Las que comparten método y plantilla de ruta se unen en una sola función con la unión de sus parámetros.`
+    : `Este cliente replica las **${calls.length} llamadas capturadas** (una función por llamada, con los valores observados como literales o por defecto), que corresponden a **${ops.length} operaciones** según la tabla. Para un cliente consolidado por operación usa JavaScript, TypeScript u OpenAPI.`);
   L.push('');
   L.push('| # | Función | Método | Ruta | Host | Llamadas | Parámetros |');
   L.push('|---|---------|--------|------|------|----------|------------|');
@@ -3285,7 +3366,15 @@ export function genReadme(project, langId) {
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
       .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
     const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
-    const fn = camel(safeName(withMarker || fnName(first)));
+    // nombre REAL según el lenguaje: JS/TS consolidan en camelCase; el resto
+    // replica la primera llamada del grupo con su convención.
+    const callNames = fnNames(calls);
+    const rawFn = callNames.get(first.id) || fnName(first);
+    const fn = consolidated ? camel(safeName(withMarker || fnName(first)))
+      : ['go', 'csharp'].includes(langId) ? pascal(rawFn)
+      : langId === 'java' ? camel(rawFn)
+      : langId === 'c' ? `api_${rawFn}`
+      : rawFn;
     const pp = pathParams(first).filter(p => !ctx0.fixedTails.has(p.value));
     const qk = [...new Set(o.group.flatMap(c => Object.keys(c.query || {})))];
     const bodyJson = first.requestBody ? tryParseJson(first.requestBody) : null;
@@ -3311,6 +3400,7 @@ export function genReadme(project, langId) {
     const baseName = method.toLowerCase() + '_' + tpl.split('/').filter(Boolean)
       .filter(seg => !/^\{.*\}$/.test(seg)).join('_');
     const withMarker = markerNames.length ? baseName + '_by_' + markerNames[0] : baseName;
+    if (langId === 'python') return fnNames(calls).get(first.id) || fnName(first);
     return camel(safeName(withMarker || fnName(first)));
   };
   const exMainFn = exFnName(exMain);

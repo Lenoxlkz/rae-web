@@ -57,8 +57,17 @@ export class HttpCall {
 
   /** true si es una llamada con datos interesantes (JSON/texto y estado 2xx/4xx). */
   get isUseful() {
+    // Algunos exportadores HAR (móvil) omiten TODOS los cuerpos de respuesta
+    // (content solo trae size+mimeType): exigir cuerpo dejaba 0 llamadas
+    // preseleccionadas y bloqueaba la generación. Una respuesta JSON con
+    // estado <500 es útil aunque el cuerpo no venga; el texto plano sin
+    // cuerpo (analytics/beacons) no se preselecciona.
     if (this.status !== null && this.status >= 200 && this.status < 500 &&
-        this.responseBody && this.mimeType && /json|text|javascript|xml/i.test(this.mimeType)) {
+        this.mimeType && /json/i.test(this.mimeType)) {
+      return true;
+    }
+    if (this.status !== null && this.status >= 200 && this.status < 500 &&
+        this.responseBody && this.mimeType && /text|javascript|xml/i.test(this.mimeType)) {
       return true;
     }
     return Boolean(this.responseBody);
