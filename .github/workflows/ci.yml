@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Core, saneado, esquemas y OpenAPI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalar herramientas de prueba
+        run: |
+          mkdir -p /tmp/tstypes
+          cd /tmp/tstypes
+          npm init -y >/dev/null
+          npm install --silent typescript@^5 @types/node@^22
+          python -m pip install --quiet openapi-spec-validator requests
+      - name: Pruebas del core
+        run: node --test tests/core.test.mjs tests/sanitize-schema.test.mjs
+      - name: Verificar que no queda automatización de captura
+        run: |
+          test ! -e server
+          test ! -e render.yaml
+          ! grep -RInE 'Obscura|Dockerfile|/api/capture|/ws/capture' \
+            README.md SECURITY.md NOTICE docs scripts tests .github
+
+  languages:
+    name: Cliente ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - python
+          - javascript
+          - typescript
+          - go
+          - java
+          - csharp
+          - php
+          - ruby
+          - c
+          - powershell
+          - openapi
+    env:
+      RAE_TOKEN: dummy
+      RAE_AUTHORIZATION: dummy
+      RAE_X_API_KEY: dummy
+      RAE_SID: dummy
+      RAE_EMAIL: fixture@example.test
+      RAE_PASSWORD: dummy
+      RAE_BASE_URL: http://127.0.0.1:8765
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        if: matrix.language == 'go'
+        with:
+          go-version: stable
+      - uses: actions/setup-java@v4
+        if: matrix.language == 'java'
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-dotnet@v4
+        if: matrix.language == 'csharp'
+        with:
+          dotnet-version: 8.0.x
+      - uses: shivammathur/setup-php@v2
+        if: matrix.language == 'php'
+        with:
+          php-version: '8.3'
+      - uses: ruby/setup-ruby@v1
+        if: matrix.language == 'ruby'
+        with:
+          ruby-version: '3.3'
+      - name: Generar clientes fixture saneados
+        run: node scripts/generate-language-fixtures.mjs /tmp/rae-language-fixtures
+      - name: Arrancar API fixture local
+        run: |
+          python scripts/fixture_api.py &
+          echo $! > /tmp/rae-fixture.pid
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/health && break
+            sleep 0.2
+          done
+      - name: Compilar y ejecutar cliente
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "/tmp/rae-language-fixtures/${{ matrix.language }}"
+          case "${{ matrix.language }}" in
+            python)
+              python -m pip install --quiet requests
+              python -m py_compile api_client.py
+              python api_client.py
+              ;;
+            javascript)
+              node --check api_client.mjs
+              node --check demo.mjs
+              node demo.mjs
+              ;;
+            typescript)
+              npm install --silent
+              npx tsc --noEmit
+              npx tsx demo.ts
+              npm test --silent
+              ;;
+            go)
+              go mod init fixture >/dev/null
+              go vet ./...
+              go run main.go
+              ;;
+            java)
+              javac ApiClient.java
+              java ApiClient
+              ;;
+            csharp)
+              dotnet new console -o app --force >/dev/null
+              cp ApiClient.cs app/Program.cs
+              dotnet run --project app
+              ;;
+            php)
+              php -l api_client.php
+              php api_client.php
+              ;;
+            ruby)
+              ruby -c api_client.rb
+              ruby api_client.rb
+              ;;
+            c)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq libcurl4-openssl-dev
+              gcc -Wall -Wextra -o api_client api_client.c -lcurl
+              ./api_client
+              ;;
+            powershell)
+              pwsh -NoProfile -Command "[void][System.Management.Automation.Language.Parser]::ParseFile('api_client.ps1', [ref]\$null, [ref]\$null)"
+              pwsh -NoProfile -File api_client.ps1
+              ;;
+            openapi)
+              python -m pip install --quiet openapi-spec-validator
+              python -c "import json; from openapi_spec_validator import validate_spec; validate_spec(json.load(open('openapi.json'))); print('OpenAPI VALID')"
+              ;;
+          esac
+      - name: Detener API fixture
+        if: always()
+        run: kill "$(cat /tmp/rae-fixture.pid)" 2>/dev/null || true
