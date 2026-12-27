@@ -224,3 +224,24 @@ test('esquemas: nulos, arrays vacíos, tipos mixtos y enum que crece', () => {
   const intFloat = schemaFromSamples([{ a: 1 }, { a: 1.5 }]);
   assert.equal(intFloat.properties.a.type, 'number');
 });
+
+test('regresión UI: Capturar (motor por servidor) eliminado; queda Importar (cURL/HAR)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../docs/index.html', import.meta.url), 'utf8');
+  const app = await readFile(new URL('../docs/js/app.js', import.meta.url), 'utf8');
+  // Las únicas pestañas de importación son cURL y HAR: sin pestaña Capturar.
+  const tabs = [...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(tabs, ['curl', 'har']);
+  // Sin campo de URL de servidor ni textos de captura por servidor en la UI.
+  for (const src of [html, app]) {
+    assert.ok(!/server-url|url del servidor|servidor de captura/i.test(src));
+  }
+  // La única mención a rae-server es la migración que borra la clave vieja.
+  const raeServerLines = app.split('\n').filter(l => l.includes('rae-server'));
+  assert.equal(raeServerLines.length, 1);
+  assert.match(raeServerLines[0], /localStorage\.removeItem\('rae-server'\)/);
+  // La pantalla restante se llama Importar / Import de cara al usuario.
+  assert.match(app, /nav_cap: 'Importar'/);
+  assert.match(app, /nav_cap: 'Import'/);
+  assert.ok(!/nav_cap: '(Capturar|Capture)'/.test(app));
+});
