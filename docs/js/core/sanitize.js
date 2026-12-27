@@ -102,14 +102,33 @@ function placeholderFor(key, value) {
   return envPlaceholder(key);
 }
 
+// Identidad de cuenta: `name` a secas es público en una serie o un capítulo,
+// pero junto a un email (o bajo user/profile/account) es el nombre de la
+// cuenta capturada y no debe salir en project.json, bundle ni HAR saneado.
+const IDENTITY_KEYS = new Set([
+  'name', 'displayname', 'fullname', 'avatar', 'avatarurl', 'photo',
+  'photourl', 'picture', 'pictureurl', 'username', 'nickname',
+]);
+const ACCOUNT_PARENT_KEYS = new Set([
+  'user', 'users', 'profile', 'account', 'me', 'authuser', 'currentuser',
+]);
+const compactKey = (k) => keySegments(k).join('');
+
 /** Copia profunda saneada de un valor JSON/formulario. */
-export function sanitizeValue(value, key = '') {
+export function sanitizeValue(value, key = '', parentKey = '') {
   if (isSensitiveKey(key)) return placeholderFor(key, value);
   if (typeof value === 'string') return sanitizeText(value);
-  if (Array.isArray(value)) return value.map(v => sanitizeValue(v, key));
+  if (Array.isArray(value)) return value.map(v => sanitizeValue(v, key, parentKey));
   if (value && typeof value === 'object') {
+    const keys = Object.keys(value);
+    const isAccountObject = ACCOUNT_PARENT_KEYS.has(compactKey(key)) ||
+      keys.some(k => ['email', 'mail', 'correo'].includes(compactKey(k)));
     const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = sanitizeValue(v, k);
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = (isAccountObject && IDENTITY_KEYS.has(compactKey(k)))
+        ? placeholderFor(k, v)
+        : sanitizeValue(v, k, key);
+    }
     return out;
   }
   return value;

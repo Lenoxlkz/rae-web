@@ -245,3 +245,24 @@ test('regresión UI: Capturar (motor por servidor) eliminado; queda Importar (cU
   assert.match(app, /nav_cap: 'Import'/);
   assert.ok(!/nav_cap: '(Capturar|Capture)'/.test(app));
 });
+
+test('regresión: nombre de cuenta junto a email no sale; nombre público sí', () => {
+  const project = new Project({
+    name: 'Fixture cuenta',
+    calls: [{
+      method: 'GET', url: 'https://api.example.test/api/user',
+      status: 200, mimeType: 'application/json',
+      responseBody: JSON.stringify({
+        data: { name: 'cuenta.fixture.123', email: EMAIL, avatar: 'https://cdn.example.test/a.png' },
+      }),
+    }, {
+      method: 'GET', url: 'https://api.example.test/api/series/list',
+      status: 200, mimeType: 'application/json',
+      responseBody: JSON.stringify({ data: [{ id: 1, name: 'Serie pública', slug: 'serie-publica' }] }),
+    }],
+  });
+  const outputs = [JSON.stringify(project.toJSON())];
+  for (const file of genBundle(project, Object.keys(GENERATORS))) outputs.push(file.content);
+  assertNoSecrets(outputs, ['cuenta.fixture.123', EMAIL, 'https://cdn.example.test/a.png']);
+  assert.ok(outputs.join('\n').includes('Serie pública'));
+});
