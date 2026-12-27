@@ -882,7 +882,10 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   for (const f of files) writeFileSync(join(dir, f.name), f.content);
   const mod = await import('file://' + join(dir, 'api_client.mjs'));
   let calls = 0;
-  const when = new Date(Date.now() + 900).toUTCString(); // ~+900 ms (margen por desfase de reloj)
+  // La fecha HTTP tiene resolución de 1 s (toUTCString trunca los ms):
+  // alinear a un segundo entero futuro para que la espera sea determinista
+  // (~1,5-2,5 s) y nunca quede en el pasado según el ms actual.
+  const when = new Date(Math.ceil((Date.now() + 1500) / 1000) * 1000).toUTCString();
   const fetchImpl = async () => {
     calls++;
     if (calls === 1) return { ok: false, status: 429,
@@ -896,7 +899,7 @@ test('R3-3b: runtime Retry-After fecha HTTP espera ~lo que falta, no 0 ms', asyn
   assert.ok(out && out.ok === true, 'reintenta tras 429 con Retry-After fecha');
   // umbral 150 ms: > backoff base del 1.er reintento (~400-650 ms) no aplica;
   // con fecha válida debe esperar la fecha, no el backoff mínimo
-  assert.ok(waited >= 150, `esperó la fecha HTTP (~900 ms), no 0 ms: ${waited} ms`);
+  assert.ok(waited >= 1000, `esperó la fecha HTTP (~1,5-2,5 s), no 0 ms: ${waited} ms`);
   rmSync(dir, { recursive: true, force: true });
 });
 
