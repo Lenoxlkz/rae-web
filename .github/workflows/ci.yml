@@ -33,7 +33,7 @@ jobs:
           test ! -e server
           test ! -e render.yaml
           ! grep -RInE 'Obscura|Dockerfile|/api/capture|/ws/capture' \
-            README.md SECURITY.md NOTICE docs scripts tests .github
+            README.md SECURITY.md NOTICE docs scripts tests
 
   languages:
     name: Cliente ${{ matrix.language }}
