@@ -52,10 +52,10 @@ const I18N = {
     saved_title: 'Proyectos guardados', saved_hint: 'Se almacenan en tu dispositivo (localStorage)',
     btn_export_all: 'Exportar todo (JSON)', btn_delete_all: 'Borrar todo',
     help_title: 'Cómo usar rae-web', help_hint: 'De la web al cliente API en 4 pasos, sin conocimientos avanzados',
-    nav_cap: 'Capturar', nav_cur: 'Curar', nav_gen: 'Generar', nav_saved: 'Guardados',
+    nav_cap: 'Importar', nav_cur: 'Curar', nav_gen: 'Generar', nav_saved: 'Guardados',
     modal_help_t: 'Inicio rápido', modal_help_s: 'De la web al cliente API sin conocimientos avanzados',
     m1_t: 'Copiar como cURL', m1_d: 'En PC: F12 → Red → clic derecho en la petición → Copiar → Copiar como cURL (bash). En Android: Kiwi o Lemur traen DevTools en el propio móvil.',
-    m2_t: 'Pegar e importar', m2_d: 'Pestaña Capturar → cURL → pega (toque largo → Pegar) → Importar. Verás la llamada desglosada.',
+    m2_t: 'Pegar e importar', m2_d: 'Pantalla Importar → cURL → pega (toque largo → Pegar) → Importar. Verás la llamada desglosada.',
     m3_t: 'Curar', m3_d: 'Marca las llamadas que quieres como funciones. Ponles nombre.',
     m4_t: 'Generar y descargar', m4_d: 'Elige lenguaje (Python, JS, Go…) y descarga tu cliente o el ZIP completo.',
     btn_got_it: 'Entendido',
@@ -66,6 +66,8 @@ const I18N = {
     h5_t: '¿Por qué es mejor que un scraper?', h5_d: 'Un scraper lee el diseño de la página y se rompe si cambian un botón. Este cliente usa la misma API que usa la propia web: aunque la rediseñen por completo, tu código sigue funcionando.',
     toast_imported: n => `Importadas ${n} llamadas. Ve a Curar.`,
     toast_parse_err: 'No se pudo interpretar la entrada. Revisa el formato.',
+    toast_too_big: 'La entrada es demasiado grande para procesarla en el móvil. Exporta un HAR más pequeño o importa por partes.',
+    toast_update: 'Hay una versión nueva de rae-web.', btn_update: 'Actualizar',
     toast_saved: 'Proyecto guardado.',
     toast_save_err: 'No se pudo guardar el proyecto (¿almacenamiento lleno?). Libera espacio y prueba de nuevo.',
     toast_copied: 'Copiado al portapapeles.',
@@ -106,10 +108,10 @@ const I18N = {
     saved_title: 'Saved projects', saved_hint: 'Stored on your device (localStorage)',
     btn_export_all: 'Export all (JSON)', btn_delete_all: 'Delete all',
     help_title: 'How to use rae-web', help_hint: 'From website to API client in 4 steps, no advanced skills needed',
-    nav_cap: 'Capture', nav_cur: 'Curate', nav_gen: 'Generate', nav_saved: 'Saved',
+    nav_cap: 'Import', nav_cur: 'Curate', nav_gen: 'Generate', nav_saved: 'Saved',
     modal_help_t: 'Quick start', modal_help_s: 'From website to API client without advanced skills',
     m1_t: 'Copy as cURL', m1_d: 'On PC: F12 → Network → right-click the request → Copy → Copy as cURL (bash). On Android: Kiwi or Lemur bring DevTools to your phone.',
-    m2_t: 'Paste and import', m2_d: 'Capture tab → cURL → long-press to paste → Import. You will see the call broken down.',
+    m2_t: 'Paste and import', m2_d: 'Import screen → cURL → long-press to paste → Import. You will see the call broken down.',
     m3_t: 'Curate', m3_d: 'Check the calls you want as functions. Name them.',
     m4_t: 'Generate and download', m4_d: 'Pick a language (Python, JS, Go…) and download your client or the full ZIP.',
     btn_got_it: 'Got it',
@@ -120,6 +122,8 @@ const I18N = {
     h5_t: 'Why is it better than a scraper?', h5_d: 'A scraper reads the page design and breaks when a button changes. This client uses the same API the website itself uses: even after a full redesign, your code keeps working.',
     toast_imported: n => `Imported ${n} calls. Go to Curate.`,
     toast_parse_err: 'Could not parse the input. Check the format.',
+    toast_too_big: 'The input is too large to process on this phone. Export a smaller HAR or import it in parts.',
+    toast_update: 'A new version of rae-web is available.', btn_update: 'Update',
     toast_saved: 'Project saved.',
     toast_save_err: 'Could not save the project (storage full?). Free up space and try again.',
     toast_copied: 'Copied to clipboard.',
@@ -189,6 +193,8 @@ function nav(screen) {
     b.classList.toggle('primary', b.dataset.nav === screen && screen === 'generate');
     // U-2: siempre un indicador de la pantalla actual, no solo en Generar
     b.classList.toggle('active', b.dataset.nav === screen);
+    if (b.dataset.nav === screen) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
   });
   if (screen === 'curate') renderCalls();
   if (screen === 'saved') renderSaved();
@@ -199,11 +205,28 @@ function nav(screen) {
 /* Importación                                                         */
 /* ------------------------------------------------------------------ */
 
+const MAX_INPUT_CHARS = 20_000_000; // ~20 MB de texto: más que eso congela el móvil
+
+function tooBig(text) {
+  if (typeof text === 'string' && text.length > MAX_INPUT_CHARS) {
+    toast(t('toast_too_big'), 'err');
+    return true;
+  }
+  return false;
+}
+
 function importResult(res) {
-  if (!res.calls.length || res.errors.length) {
-    toast(t('toast_parse_err'), 'err');
-    (res.errors || ['?']).forEach(e => console.warn('[rae]', e));
+  if (!res.calls.length) {
+    // error concreto del parser (ya saneado), no un genérico que no ayuda
+    const detail = (res.errors || []).find(Boolean);
+    toast(detail ? String(detail).slice(0, 180) : t('toast_parse_err'), 'err');
+    (res.errors || []).forEach(e => console.warn('[rae]', e));
     return;
+  }
+  if (res.errors.length) {
+    // éxito parcial (p. ej. varios cURL y uno roto): se importa lo bueno
+    toast(String(res.errors[0]).slice(0, 180), 'warn');
+    res.errors.forEach(e => console.warn('[rae]', e));
   }
   for (const w of res.warnings || []) console.info('[rae]', w);
   // A-1: hidratar TODO a HttpCall en este único punto (cURL/HAR/servidor).
@@ -507,8 +530,9 @@ function bindEvents() {
   // tabs
   $$('.tab').forEach(tab => {
     tab.addEventListener('click', () => {
-      $$('.tab').forEach(x => x.classList.remove('active'));
+      $$('.tab').forEach(x => { x.classList.remove('active'); x.setAttribute('aria-selected', 'false'); });
       tab.classList.add('active');
+      tab.setAttribute('aria-selected', 'true');
       $$('.tab-panel').forEach(p => { p.hidden = p.dataset.panel !== tab.dataset.tab; });
     });
   });
@@ -532,6 +556,7 @@ function bindEvents() {
   // importar cURL
   $('#btn-parse-curl').addEventListener('click', () => {
     const text = $('#curl-input').value;
+    if (tooBig(text)) return;
     importResult(parseCurl(text));
   });
   $('#btn-demo-curl').addEventListener('click', () => {
@@ -542,6 +567,7 @@ function bindEvents() {
   $('#btn-load-har').addEventListener('click', () => {
     const f = $('#har-file').files[0];
     if (!f) { toast(t('toast_parse_err'), 'err'); return; }
+    if (f.size > MAX_INPUT_CHARS) { toast(t('toast_too_big'), 'err'); return; }
     const reader = new FileReader();
     reader.onload = () => importResult(parseHar(reader.result));
     reader.readAsText(f);
@@ -551,6 +577,7 @@ function bindEvents() {
     $('#har-paste-row').hidden = false;
   });
   $('#btn-import-har-text').addEventListener('click', () => {
+    if (tooBig($('#har-text').value)) return;
     importResult(parseHar($('#har-text').value));
   });
   // proyecto
@@ -623,7 +650,33 @@ function init() {
   bindEvents();
   renderLangChips();
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let updateShown = false;
+    const showUpdate = () => {
+      // Sin este aviso, la PWA abierta seguía con assets viejos en memoria
+      // aunque el servidor ya sirviera la versión nueva (confusión real).
+      if (!hadController || updateShown) return;
+      updateShown = true;
+      const el = document.createElement('div');
+      el.className = 'toast ok';
+      el.textContent = `${t('toast_update')} `;
+      const btn = document.createElement('button');
+      btn.className = 'btn small primary';
+      btn.textContent = t('btn_update');
+      btn.addEventListener('click', () => location.reload());
+      el.appendChild(btn);
+      $('#toasts').appendChild(el);
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', showUpdate);
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      reg.addEventListener('updatefound', () => {
+        const installing = reg.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'installed') showUpdate();
+        });
+      });
+    }).catch(() => {});
   }
 }
 

@@ -49,7 +49,7 @@ Este paso se hace **una sola vez**. Después, el marcador sirve para cualquier s
 
 ### Paso 4 · Usarlo en rae-web
 
-Sube el archivo HAR (o pega el cURL) en https://lenoxlkz.github.io/rae-web/ → pestaña **HAR** (o **cURL**) → genera tu cliente de API, listo para conectar con el plugin y la app consumidora. Todo se procesa dentro de tu propio navegador; tus tokens y cookies no salen de tu dispositivo.
+Sube el archivo HAR (o pega el cURL) en https://lenoxlkz.github.io/rae-web/ → pantalla **Importar** → pestaña **HAR** (o **cURL**) → genera tu cliente de API, listo para conectar con el plugin y la app consumidora. Todo se procesa dentro de tu propio navegador; tus tokens y cookies no salen de tu dispositivo.
 
 ### Si algo falla
 

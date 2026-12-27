@@ -18,7 +18,11 @@ tokens y sesiones vivas. El diseño asume:
 - **Almacenamiento**: proyectos en `localStorage` del dispositivo del usuario,
   sin sincronización externa.
 - **Saneado obligatorio**: contraseñas, cookies, tokens, correos, códigos SSO
-  y claves de terceros se redactan al importar y antes de generar. Los clientes
+  y claves de terceros se redactan al importar y antes de generar, incluidas
+  variantes camelCase (`authToken`, `userPassword`), parámetros sensibles en
+  el fragmento de la URL (`#access_token=…`), en Referer/Location y en cuerpos
+  JSON, form, XML y multipart. Un secreto escrito en prosa dentro de una nota
+  o en un nombre puesto a mano no es detectable: revisa antes de compartir. Los clientes
   leen referencias `RAE_*` desde variables de entorno; OpenAPI declara la
   autenticación solo por nombre. Aun así, revisa cualquier cliente antes de compartirlo.
 
